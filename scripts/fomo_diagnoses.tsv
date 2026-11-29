@@ -1,0 +1,161 @@
+key	display	aliases	measure
+AD	Alzheimer's disease	AD|Alzheimers disease|Alzheimer disease	global_cdr
+FTD	Frontotemporal dementia	FTD	dementia_severity_category
+dementia	Dementia (subtype unspecified)	Dementia|Demented	dementia_severity_category
+very_mild_dementia	Very mild dementia	very_mild_dementia	dementia_severity_category
+mild_dementia	Mild dementia	mild_dementia	dementia_severity_category
+moderate_dementia	Moderate dementia	moderate_dementia	dementia_severity_category
+PD	Parkinson's disease	PD|Parkinson	
+pd_no_mild_hyposmia	Parkinson's disease with no or mild hyposmia	Parkinson's - no/mild hyposmia	
+pd_severe_hyposmia	Parkinson's disease with severe hyposmia	Parkinson's - severe hyposmia	
+pd_mci	Parkinson's disease with mild cognitive impairment	Parkinson's disease - mild cognitive impairment	
+pd_normal_cognition	Parkinson's disease with normal cognition	Parkinson's disease - normal cognition	
+stroke	Stroke (subtype unspecified)	Stroke	
+acute_ischemic_stroke	Acute ischemic stroke		
+chronic_stroke	Chronic stroke (subtype unspecified)		
+cortical_cerebral_infarction	Cortical cerebral infarction		
+perinatal_stroke	Perinatal stroke		
+infarct_unspecified	Infarct (site unspecified)	Infarct	
+premature_infarct	Infarct in a preterm infant	Premature Infarct	
+intracerebral_hemorrhage	Intracerebral hemorrhage		
+intraventricular_hemorrhage	Intraventricular hemorrhage		
+premature_intraventricular_hemorrhage	Intraventricular hemorrhage in a preterm infant	Premature intraventricular hemorrhage	
+subarachnoid_hemorrhage	Subarachnoid hemorrhage	subararachnoidal hemorrhage	
+subdural_hemorrhage	Subdural hemorrhage	subdurale hemorrhagy	
+subdural_hygroma	Subdural hygroma	subdural hygrom	
+brain_metastases	Brain metastases		initial_brain_metastasis_count
+brain_tumor	Brain tumor (type unspecified)	Brain Tumor	who_tumor_grade
+tumor_unspecified	Tumor (site and type unspecified)	Tumor	
+glioma	Glioma		who_tumor_grade
+glioma_grade_2	Glioma grade II	Glioma II	who_tumor_grade
+glioma_who_grade_2	Glioma WHO grade II	Glioma WHO II	who_tumor_grade
+glioma_who_grade_3	Glioma WHO grade III	Glioma WHO III	who_tumor_grade
+glioma_who_grade_4	Glioma WHO grade IV	Glioma WHO IV	who_tumor_grade
+anaplastic_glioma	Anaplastic glioma		
+low_grade_diffuse_glioma	Low-grade diffuse glioma		
+pontine_glioma	Pontine glioma	Pons Gliom	
+glioblastoma	Glioblastoma		
+astrocytoma	Astrocytoma		
+pilocytic_astrocytoma	Pilocytic astrocytoma	pylocytic astrocytom	
+anaplastic_astrocytoma	Anaplastic astrocytoma		
+anaplastic_astrocytoma_grade_2_3	Anaplastic astrocytoma grade II–III	Anaplastic astrocytoma II-III	
+anaplastic_astrocytoma_grade_3	Anaplastic astrocytoma grade III	Anaplastic astrocytoma III	who_tumor_grade
+oligodendroglioma	Oligodendroglioma		
+oligodendroglioma_grade_2	Oligodendroglioma grade II	Oligodendroglioma II	who_tumor_grade
+anaplastic_oligodendroglioma	Anaplastic oligodendroglioma		
+oligoastrocytoma	Oligoastrocytoma		
+oligoastrocytoma_grade_2	Oligoastrocytoma grade II	Oligo-astrocytoma II	who_tumor_grade
+mixed_oligoastrocytoma	Mixed oligoastrocytoma		
+anaplastic_oligoastrocytoma	Anaplastic oligoastrocytoma		
+anaplastic_mixed_oligoastrocytoma	Anaplastic mixed oligoastrocytoma		
+meningioma	Meningioma		who_tumor_grade
+meningioma_grade_1	Meningioma grade I	Meningioma I	who_tumor_grade
+meningioma_grade_2	Meningioma grade II	Meningioma II	who_tumor_grade
+meningioma_who_grade_1	Meningioma WHO grade I	Meningioma WHO I	who_tumor_grade
+ependymoma	Ependymoma	Ependymom	who_tumor_grade
+ependymoma_grade_2	Ependymoma grade II	Ependymoma II	who_tumor_grade
+pituitary_adenoma	Pituitary adenoma	Pituitary adenomas	
+medulloblastoma	Medulloblastoma		
+ganglioglioma	Ganglioglioma		
+dnet	Dysembryoplastic neuroepithelial tumor	DNET	
+low_grade_glioneuronal_tumor	Low-grade glioneuronal tumor		
+neuroectodermal_tumor	Neuroectodermal tumor		
+diffuse_large_b_cell_lymphoma	Diffuse large B-cell lymphoma		
+metastatic_lung_carcinoma	Metastatic lung carcinoma		
+epilepsy	Epilepsy		
+epilepsy_surgery	Epilepsy (surgery cohort)	Epilepsy surgery	
+temporal_lobe_epilepsy	Temporal lobe epilepsy		
+temporal_or_parietal_lobe_epilepsy	Temporal or parietal lobe epilepsy		
+drug_resistant_epilepsy	Drug-resistant epilepsy		
+medication_resistant_epilepsy	Medication-resistant epilepsy		
+medically_refractory_epilepsy	Medically refractory epilepsy		
+intractable_epilepsy	Intractable epilepsy		
+focal_cortical_dysplasia	Focal cortical dysplasia		
+gray_matter_heterotopia	Gray matter heterotopia		
+heterotopia	Heterotopia (type unspecified)	heterotopia	
+adhd	Attention deficit hyperactivity disorder	ADHD	
+adhd_non_substance_user	ADHD Non-Substance User (used Marijuana less than 4x/past year)		
+adhd_substance_user	ADHD Substance User (used Marijuana once per month or more)		
+adhd_combined	ADHD, combined presentation	ADHD-Combined	
+adhd_hyperactive_impulsive	ADHD, hyperactive/impulsive presentation	ADHD-Hyperactive/Impulsive	
+adhd_inattentive	ADHD, inattentive presentation	ADHD-Inattentive	
+adhd_gfc	ADHD-GFC		
+adhd_lpx	ADHD-LPX		
+adhd_mph	ADHD-MPH		
+adhd_naive	ADHD-NAIVE		
+autism_spectrum_disorder	Autism spectrum disorder		
+dyslexia	Dyslexia		
+spelling_disorder	Spelling disorder		
+developmental_prosopagnosia	Developmental prosopagnosia	Developmental prosopagnosic|Developmental prosopagnosics	
+bipolar_disorder	Bipolar disorder	BIPOLAR	
+borderline_personality_disorder	Borderline personality disorder		
+obsessive_compulsive_disorder	Obsessive compulsive disorder		
+major_depressive_disorder	Major depressive disorder		
+persistent_depressive_disorder	Persistent depressive disorder		
+mild_depression	Mild depression		
+mild_or_moderate_depression	Mild or moderate depression		
+depression_cbt	Depression - cognitive behavioral therapy		
+depression_no_treatment	Depression - no treatment		
+depression_rt_fmri_neurofeedback	Depression - rt-fMRI neurofeedback treatment		
+schizophrenia	Schizophrenia	SCHZ	
+schizophrenia_current_ah	Schizophrenia with current auditory hallucinations		
+schizophrenia_no_current_ah	Schizophrenia without current auditory hallucinations		
+first_episode_schizophrenia	First-episode schizophrenia		
+first_episode_affective_psychosis	First-episode affective psychosis		
+cocaine_use_disorder	Cocaine use disorder		
+cocaine_use_disorder_sham	Cocaine use disorder - sham		
+cocaine_use_disorder_treatment	Cocaine use disorder - treatment		
+multiple_sclerosis	Multiple sclerosis	MS	
+motor_neuron_disease	Motor neuron disease		
+traumatic_brain_injury	Traumatic brain injury	TBI	
+cervical_dystonia	Cervical dystonia		
+upper_limb_dystonia	Upper limb dystonia		
+polyneuropathy	Polyneuropathy		
+spinocerebellar_ataxia_type_2	Spinocerebellar ataxia type 2		
+intracranial_aneurysm	Intracranial aneurysm	Intracranial aneurysms|Brain aneurysm(s)	
+arachnoid_cyst	Arachnoid cyst	Arachnoidal cyst	
+arnold_chiari_malformation	Arnold Chiari malformation		
+brain_abscess	Brain abscess		
+cerebral_edema	Cerebral edema	brain oedem	
+cerebellar_atrophy	Cerebellar atrophy		
+cerebellar_calcification	Cerebellar calcification		
+cerebral_atrophy	Cerebral atrophy		
+cerebral_atrophy_hydrocephalus	Cerebral atrophy with hydrocephalus	cerebral atrophy hydrocephalus	
+cerebral_cerebellar_atrophy	Cerebral and cerebellar atrophy	cerebral/cerebellar atrophy	
+hydrocephalus	Hydrocephalus		
+hydrocephalus_vp_shunt	Hydrocephalus with a VP shunt	VP shunt Hydrocephalus	
+premature_hydrocephalus	Hydrocephalus in a preterm infant	premature hydrocephalus	
+congenital_cmv	Congenital CMV infection	Congenital CMV	
+meningitis	Meningitis		
+corpus_callosum_agenesis	Corpus callosum agenesis		
+cranial_fasciitis	Cranial fasciitis		
+craniosynostosis	Craniosynostosis		
+crouzon_syndrome	Crouzon syndrome		
+dandy_walker_continuum	Dandy-Walker continuum		
+delayed_myelination_cerebral_atrophy	Delayed myelination with cerebral atrophy	Delayed myelinisation cerebral atrophy	
+encephalocele	Encephalocele		
+encephalomalacia	Encephalomalacia	encephalomalasy	
+bilirubin_encephalopathy	Bilirubin encephalopathy	encephalopathy (biliribun)	
+fragile_x_syndrome	Fragile X syndrome		
+hie	Hypoxic-ischemic encephalopathy	HIE	
+hie_cerebral_edema	Hypoxic-ischemic encephalopathy with cerebral edema	HIE cerebral oedeme	
+premature_hie	Hypoxic-ischemic encephalopathy in a preterm infant	premature HIE	
+leigh_syndrome	Leigh syndrome		
+meningocele	Meningocele		
+mitochondriopathy	Mitochondriopathy	Mithocondriopathy	
+neurofibromatosis_type_1	Neurofibromatosis type 1	NF1|NF 1	
+plagiocephaly	Plagiocephaly		
+brachycephaly	Brachycephaly		
+macrocephaly	Macrocephaly		
+polymicrogyria	Polymicrogyria	polymicroglia	
+premature_polymicrogyria	Polymicrogyria in a preterm infant	premature Polymicrogyria	
+pvl	Periventricular leukomalacia	PVL	
+premature_pvl	Periventricular leukomalacia in a preterm infant	premature PVL	
+premature_pvl_hydrocephalus	Periventricular leukomalacia with hydrocephalus in a preterm infant	Premature PVL Hydrocephalus	
+septo_optic_dysplasia	Septo-optic dysplasia	Septooptic dysplasy	
+sturge_weber_syndrome	Sturge-Weber syndrome	Sturge-Weber-Syndrom	
+hearing_loss	Hearing loss		
+fibromyalgia	Fibromyalgia		
+osteoarthritis	Osteoarthritis		
+unilateral_glaucoma	Unilateral glaucoma		
+type_1_diabetes	Type 1 diabetes		
