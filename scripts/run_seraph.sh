@@ -2,12 +2,28 @@
 # Run inside the cluster's permitted compute allocation, not a login-node training job.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+case "${*}" in
+  "") GPUS=1 ;;
+  --4) GPUS=4 ;;
+  *) printf 'Usage: bash scripts/run_seraph.sh [--4]\n' >&2; exit 2 ;;
+esac
 METADATA_ROOT="${METADATA_ROOT:?Set METADATA_ROOT to the supplied metadata_v2 directory}"
 IMAGE_ROOT="${IMAGE_ROOT:-/data/gykwak03/AIBL}"
 CHECKPOINT="${CHECKPOINT:-/data/gykwak03/models/neuro-jepa-base}"
-RUN_DIR="${RUN_DIR:-runs/aibl_neurojepa_clef_v1}"
+if [[ -n ${SLURM_JOB_ID:-} ]]; then
+  RUN_DIR="${RUN_DIR:-runs/aibl_${SLURM_JOB_ID}}"
+else
+  RUN_DIR="${RUN_DIR:-runs/aibl_neurojepa_clef_v1}"
+fi
 PYTHON="${PYTHON:-python}"
 DEVICE="${DEVICE:-cuda}"
+if [[ "$GPUS" == 4 ]]; then
+  # Keep four independent CPU preprocessing workers within the Slurm CPU budget.
+  threads=$(( ${SLURM_CPUS_PER_TASK:-4} / GPUS ))
+  export OMP_NUM_THREADS=$(( threads > 0 ? threads : 1 ))
+  export MKL_NUM_THREADS="$OMP_NUM_THREADS"
+  export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
+fi
 LABELS="data/typed_v1/AIBL.jsonl"
 FEATURES="features/aibl_neurojepa_base"
 SCHEMA="features/aibl_schema_minilm.pt"
@@ -18,7 +34,7 @@ fi
 if [[ ! -f data/aibl_volumes.csv ]]; then
   "$PYTHON" prepare_aibl_manifest.py --labels "$LABELS" --image-root "$IMAGE_ROOT" --output data/aibl_volumes.csv
 fi
-"$PYTHON" extract_tokens.py --manifest data/aibl_volumes.csv --checkpoint "$CHECKPOINT" --output "$FEATURES" --resume --device "$DEVICE"
+"$PYTHON" extract_tokens.py --manifest data/aibl_volumes.csv --checkpoint "$CHECKPOINT" --output "$FEATURES" --resume --device "$DEVICE" --gpus "$GPUS"
 if [[ ! -f "$SCHEMA" ]]; then
   "$PYTHON" schema_text.py --output "$SCHEMA"
 fi

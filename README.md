@@ -143,6 +143,16 @@ identity, per-array hashes, token shape and encoder time. `--resume` verifies ex
 arrays and accepts only identical extraction provenance. The training runner checks
 the completed cache and each selected token file's fingerprint.
 
+Use `--4` (or `--gpus 4`) with `extract_tokens.py` to assign independent scans to
+four visible CUDA devices on the same node. One process owns each GPU, and the
+parent publishes each successful result to the same feature cache. The GPU count
+does not change the cache fingerprint. An interrupted single-GPU extraction can
+therefore continue with four GPUs using `--resume` and the original checkpoint,
+manifest, storage dtype, environment and output directory. A single untracked
+file left by the old extractor is backed up and recomputed if its ID belongs to
+the original manifest. Completed arrays still require recorded source and token
+checksums before they are reused.
+
 ## Encode schema text and train the head
 
 ```bash
@@ -198,6 +208,31 @@ Choose a new `RUN_DIR` for a new experiment. Existing outputs are protected.
 The script defaults to `DEVICE=cuda`, so missing GPU allocation fails clearly.
 It finishes with a ten-volume runtime benchmark; those predictions are not an
 additional held-out accuracy evaluation.
+
+To submit the existing AIBL experiment from the Moana login node:
+
+```bash
+cd /data/gykwak03/capstone_mri/SoftwareCapstoneDesign
+bash scripts/submit_seraph.sh --4
+```
+
+With no flag, the submission requests one GPU. `--4` requests four GPUs on one
+node for extraction. If the site only offers GPUs across several nodes, use the
+single-GPU mode. Inside an existing four-GPU allocation, use
+`bash scripts/run_seraph.sh --4` with the usual path variables set. The head
+training and inference benchmark still run on one GPU. A fresh head fit begins
+if a previous job stopped during training. The extraction cache is shared across
+these jobs, so stop or finish the old job before submitting another, especially
+when the old job is running the previous extractor without a cache lock.
+
+The submission script uses the sibling `.venv`, `Neuro-JEPA`, `metadata_v2` and
+`AIBL/origin_v250110` paths under `capstone_mri`. You can override these with
+`PYTHON`, `CHECKPOINT`, `METADATA_ROOT` and `IMAGE_ROOT`. For DICOM conversion,
+install `dcm2niix` in that venv or provide it on `PATH`. The script uses the
+partition `batch_ugrad_advisor_x` with Slurm's default account and QoS. Use
+`AIBL_PARTITION`, `AIBL_CPUS`, `AIBL_MEMORY` or `AIBL_TIME` to override job
+resources. Logs are `capstone_mri/aibl-JOBID.log` and the run output defaults to
+`runs/aibl_JOBID` in the repository.
 
 For complete MRI-to-answer inference after training:
 
