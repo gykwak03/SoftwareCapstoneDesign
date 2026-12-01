@@ -64,7 +64,7 @@ class NeuroJepaIntegrationTests(unittest.TestCase):
         import torch
         from aibl_cohort import OPTION_IDS
         from scripts.schema import AIBL_VERSION, QUESTION_IDS, aibl_questions, schema_hash
-        from decision_head import AIBLDecisionModel
+        from decision_head import AIBLDecisionModel, LEGACY_SCORING
         from predict_aibl import predict
         # Synthetic schema vectors test wiring only; production uses frozen MiniLM.
         counts = [len(OPTION_IDS[key]) for key in QUESTION_IDS]
@@ -74,10 +74,13 @@ class NeuroJepaIntegrationTests(unittest.TestCase):
                   "question_vectors": torch.randn(5, 8), "type_ids": torch.tensor([0, 1, 2, 2, 2]),
                   "option_contexts": [torch.randn(n, 8) for n in counts],
                   "option_lexical": [torch.randn(n, 8) for n in counts]}
-        head = AIBLDecisionModel(192, schema, width=16, heads=4, routing_layers=1, layers=1, feedforward=32)
+        head = AIBLDecisionModel(192, schema, width=16, heads=4, routing_layers=1, layers=1, feedforward=32,
+                                 scoring_mode=LEGACY_SCORING)
+        legacy_config = dict(head.head.config)
+        del legacy_config["scoring_mode"]
         head_path = root / "synthetic_head.pt"
         artifact = {"format": "aibl-joint-schema-head-v1", "label_schema": AIBL_VERSION,
-                    "schema": schema, "head_config": head.head.config, "state_dict": head.state_dict(),
+                    "schema": schema, "head_config": legacy_config, "state_dict": head.state_dict(),
                     "encoder": {k: v for k, v in provenance.items() if k != "images"},
                     "temperatures": {key: 1. for key in QUESTION_IDS}}
         torch.save(artifact, head_path)
@@ -94,6 +97,7 @@ class NeuroJepaIntegrationTests(unittest.TestCase):
             self.assertAlmostEqual(sum(probabilities.values()), 1., places=5)
         runtime = json.loads(args.output.with_suffix(".runtime.json").read_text())
         self.assertTrue(runtime["includes_mri_encoding"])
+        self.assertEqual(runtime["scoring_mode"], LEGACY_SCORING)
         self.assertEqual(runtime["scans"], 1)
         self.assertGreater(runtime["encoder_and_head_seconds"], 0.)
         artifact["encoder"]["checkpoint_sha256"] = "wrong-weight-checksum"

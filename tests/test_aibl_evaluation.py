@@ -138,6 +138,32 @@ class ModelTests(unittest.TestCase):
                 "option_contexts": [torch.randn(len(OPTION_IDS[k]), width) for k in QUESTION_IDS],
                 "option_lexical": [torch.randn(len(OPTION_IDS[k]), width) for k in QUESTION_IDS]}
 
+    def test_clef_gate_scales_cosine_and_residual_and_trains_residual_at_initialization(self):
+        import torch
+        from decision_head import AIBLDecisionModel, LEGACY_SCORING
+
+        torch.set_num_threads(1)
+        schema = self.text_schema()
+        dims = dict(width=16, heads=4, routing_layers=1, layers=1, feedforward=32)
+        current = AIBLDecisionModel(8, schema, **dims).eval()
+        with torch.no_grad():
+            for param in current.parameters():
+                param.zero_()
+            # Zero lexical prior, parallel field/option vectors, and constant residual 2.
+            current.head.field_norm.bias.fill_(1)
+            current.head.option_norm.bias.fill_(1)
+            current.head.residual_scorer[-1].bias.fill_(2)
+        legacy = AIBLDecisionModel(8, schema, scoring_mode=LEGACY_SCORING, **dims).eval()
+        legacy.load_state_dict(current.state_dict())
+        tokens = torch.zeros(1, 2, 8)
+        mask = torch.zeros(1, 2, dtype=torch.bool)
+        current_logit = current(tokens, mask)["diagnosis"][0, 0]
+        legacy_logit = legacy(tokens, mask)["diagnosis"][0, 0]
+        torch.testing.assert_close(current_logit, torch.tensor(1.5))
+        torch.testing.assert_close(legacy_logit, torch.tensor(1.0))
+        current_logit.backward()
+        torch.testing.assert_close(current.head.residual_scorer[-1].bias.grad, torch.tensor([0.5]))
+
     def test_joint_decoder_padding_option_equivariance_and_backward(self):
         import torch
         from decision_head import AIBLDecisionModel, decision_loss
@@ -222,6 +248,8 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(report["test_calibrated"]["questions"]["cdr"]["n"], 3)
             checkpoint = torch.load(output / "decision_head.pt", weights_only=True)
             self.assertEqual(checkpoint["format"], "aibl-joint-schema-head-v1")
+            self.assertEqual(checkpoint["head_config"]["scoring_mode"], "clef_sigmoid")
+            self.assertEqual(report["head_config"]["scoring_mode"], "clef_sigmoid")
 
 if __name__ == "__main__":
     unittest.main()

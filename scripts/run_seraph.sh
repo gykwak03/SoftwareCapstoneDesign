@@ -2,12 +2,13 @@
 # Run inside the cluster's permitted compute allocation, not a login-node training job.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+HEAD_ONLY=false
 case "${*}" in
   "") GPUS=1 ;;
   --4) GPUS=4 ;;
-  *) printf 'Usage: bash scripts/run_seraph.sh [--4]\n' >&2; exit 2 ;;
+  --head-only) GPUS=1; HEAD_ONLY=true ;;
+  *) printf 'Usage: bash scripts/run_seraph.sh [--4|--head-only]\n' >&2; exit 2 ;;
 esac
-METADATA_ROOT="${METADATA_ROOT:?Set METADATA_ROOT to the supplied metadata_v2 directory}"
 IMAGE_ROOT="${IMAGE_ROOT:-/data/gykwak03/AIBL}"
 CHECKPOINT="${CHECKPOINT:-/data/gykwak03/models/neuro-jepa-base}"
 if [[ -n ${SLURM_JOB_ID:-} ]]; then
@@ -27,6 +28,11 @@ fi
 LABELS="data/typed_v1/AIBL.jsonl"
 FEATURES="features/aibl_neurojepa_base"
 SCHEMA="features/aibl_schema_minilm.pt"
+if [[ "$HEAD_ONLY" == true ]]; then
+  exec "$PYTHON" run_aibl.py fit --labels "$LABELS" --features "$FEATURES" \
+    --schema-embeddings "$SCHEMA" --output "$RUN_DIR" --device "$DEVICE"
+fi
+METADATA_ROOT="${METADATA_ROOT:?Set METADATA_ROOT to the supplied metadata_v2 directory}"
 if [[ ! -f "$LABELS" ]]; then
   "$PYTHON" generate_cohorts.py --metadata-root "$METADATA_ROOT" --output data/typed_v1 --cohorts AIBL
 fi

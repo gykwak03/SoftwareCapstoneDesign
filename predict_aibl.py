@@ -12,7 +12,7 @@ from extract_tokens import (DEFAULT_CHECKPOINT, PREPROCESS_VERSION, read_manifes
 
 def predict(args):
     import torch
-    from decision_head import AIBLDecisionModel, NeuroJepaDecisionModel
+    from decision_head import AIBLDecisionModel, LEGACY_SCORING, NeuroJepaDecisionModel
     if args.output.exists() or args.output.with_suffix(".runtime.json").exists():
         raise ValueError("prediction output exists; choose a new file")
     artifact = torch.load(args.head, map_location="cpu", weights_only=True)
@@ -36,6 +36,8 @@ def predict(args):
     if any(not 0 < temperatures[key] < float("inf") for key in QUESTION_IDS):
         raise ValueError("invalid calibration temperatures")
     config = dict(artifact["head_config"])
+    # V1 checkpoints saved before scoring was recorded used the residual-only tanh gate.
+    config.setdefault("scoring_mode", LEGACY_SCORING)
     input_width = config.pop("input_width")
     if config.pop("text_width") != schema["question_vectors"].shape[1]:
         raise ValueError("inconsistent text embedding width")
@@ -106,6 +108,7 @@ def predict(args):
                "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
                "device_total_bytes": torch.cuda.get_device_properties(device).total_memory if device.type == "cuda" else None,
                "head_sha256": digest(args.head), "encoder_checkpoint_sha256": encoder_info["checkpoint_sha256"],
+               "scoring_mode": head.head.scoring_mode,
                "preprocess_seconds": total_preprocess, "encoder_and_head_seconds": total_model,
                "encoder_and_head_ms_per_scan": total_model * 1000 / len(volumes),
                "peak_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,

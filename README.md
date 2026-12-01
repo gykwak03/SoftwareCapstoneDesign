@@ -179,6 +179,15 @@ tokens replace LLM memory and MiniLM representations replace LLM text states.
 This is an **MRI adaptation of the architecture**, not direct reuse of CLEF's
 Qwen backbone or pretrained head weights. See [source attribution](THIRD_PARTY.md).
 
+New heads use CLEF's sigmoid gate over the sum of scaled cosine and residual
+scores. The selected scoring mode is stored in the checkpoint and metrics.
+Existing head checkpoints with no recorded mode are loaded with the earlier
+residual-only tanh gate and retain their original predictions. To evaluate the
+sigmoid gate, use the existing feature and schema caches and fit a new head in a
+new run directory. Keep the same labels and seed to reproduce the patient split.
+On Moana, submit just head training with `bash scripts/submit_seraph.sh --head-only`
+after the token cache is finalized and the schema cache is available.
+
 Defaults retain width 1024, routing 2, decoder 4, attention heads 16 and FFN 4096.
 Batch size defaults to 4. Explicit dimension overrides are recorded in the run.
 Actual VRAM and throughput on A2000 12 GB / RTX 3090 must be measured on the server.

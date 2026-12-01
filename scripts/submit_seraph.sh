@@ -4,7 +4,8 @@ set -euo pipefail
 case "${*}" in
   "") GPUS=1; LAUNCH='exec bash scripts/run_seraph.sh' ;;
   --4) GPUS=4; LAUNCH='exec bash scripts/run_seraph.sh --4' ;;
-  *) printf 'Usage: bash scripts/submit_seraph.sh [--4]\n' >&2; exit 2 ;;
+  --head-only) GPUS=1; LAUNCH='exec bash scripts/run_seraph.sh --head-only' ;;
+  *) printf 'Usage: bash scripts/submit_seraph.sh [--4|--head-only]\n' >&2; exit 2 ;;
 esac
 
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,12 +21,28 @@ if [[ ! -x "$PYTHON" ]]; then
   printf 'Python is not executable: %s\n' "$PYTHON" >&2
   exit 2
 fi
-for filename in config.json model.safetensors; do
-  if [[ ! -s "$CHECKPOINT/$filename" ]]; then
-    printf 'Missing Neuro-JEPA file: %s\n' "$CHECKPOINT/$filename" >&2
-    exit 2
-  fi
-done
+if [[ "$*" == --head-only ]]; then
+  "$PYTHON" - "$PROJECT" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+project = Path(sys.argv[1])
+manifest = project / "features/aibl_neurojepa_base/feature_manifest.json"
+if not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")).get("finalized") is not True:
+    raise SystemExit("The AIBL token cache is incomplete. Finish extraction before submitting head training.")
+for name in ("data/typed_v1/AIBL.jsonl", "features/aibl_schema_minilm.pt"):
+    if not (project / name).is_file():
+        raise SystemExit(f"Missing head training input: {name}")
+PY
+else
+  for filename in config.json model.safetensors; do
+    if [[ ! -s "$CHECKPOINT/$filename" ]]; then
+      printf 'Missing Neuro-JEPA file: %s\n' "$CHECKPOINT/$filename" >&2
+      exit 2
+    fi
+  done
+fi
 
 # Slurm runs a spooled copy of the submission script. Open the original runner
 # from the repository so its BASH_SOURCE still points at the project.

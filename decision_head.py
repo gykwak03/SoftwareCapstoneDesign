@@ -12,6 +12,9 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
+CLEF_SCORING = "clef_sigmoid"
+LEGACY_SCORING = "legacy_tanh"
+
 class EvidenceRoutingLayer(nn.Module):
     def __init__(self, width, heads, feedforward, dropout=0.):
         super().__init__()
@@ -32,12 +35,16 @@ class EvidenceRoutingLayer(nn.Module):
 
 class JointSchemaHead(nn.Module):
     def __init__(self, input_width, text_width, width=1024, routing_layers=2,
-                 layers=4, heads=16, feedforward=4096, dropout=0.):
+                 layers=4, heads=16, feedforward=4096, dropout=0., scoring_mode=CLEF_SCORING):
         super().__init__()
         if min(width, input_width, text_width, heads, feedforward) < 1 or width % heads or min(routing_layers, layers) < 1:
             raise ValueError("invalid JointSchemaHead dimensions")
+        if scoring_mode not in (CLEF_SCORING, LEGACY_SCORING):
+            raise ValueError(f"unknown JointSchemaHead scoring mode: {scoring_mode}")
+        self.scoring_mode = scoring_mode
         self.config = dict(input_width=input_width, text_width=text_width, width=width, routing_layers=routing_layers,
-                           layers=layers, heads=heads, feedforward=feedforward, dropout=dropout)
+                           layers=layers, heads=heads, feedforward=feedforward, dropout=dropout,
+                           scoring_mode=scoring_mode)
         self.hidden_norm = nn.LayerNorm(input_width)
         self.memory_projection = nn.Linear(input_width, width, bias=False)
         self.global_projection = nn.Linear(input_width, width, bias=False)
@@ -94,8 +101,11 @@ class JointSchemaHead(nn.Module):
             cosine = F.cosine_similarity(field, values, dim=-1)
             features = torch.cat([field, values, field * values, (field - values).abs()], dim=-1)
             residual = self.residual_scorer(features).squeeze(-1)
-            outputs.append(prior + self.joint_logit_scale.clamp(max=math.log(100.)).exp() * cosine
-                           + self.residual_gate.tanh() * residual)
+            scaled_cosine = self.joint_logit_scale.clamp(max=math.log(100.)).exp() * cosine
+            if self.scoring_mode == CLEF_SCORING:
+                outputs.append(prior + self.residual_gate.sigmoid() * (scaled_cosine + residual))
+            else:
+                outputs.append(prior + scaled_cosine + self.residual_gate.tanh() * residual)
         return outputs
 
 class AIBLDecisionModel(nn.Module):

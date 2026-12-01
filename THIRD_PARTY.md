@@ -12,6 +12,11 @@ vector is a masked mean, replacing the LLM's final sequence position. Projection
 dimensions therefore differ from the original LLM integration. No CLEF backbone
 or pretrained decision-head weights are redistributed or loaded.
 
+New heads use CLEF's final formula, `prior + sigmoid(gate) * (scaled_cosine + residual)`.
+The prior still uses trainable projections of frozen MRI and MiniLM representations.
+Earlier checkpoints used a residual-only tanh gate. Their original scoring is
+preserved when loaded for inference.
+
 The default head width, routing layers, decoder layers, heads and feedforward size
 match `joint_head_config.json`: 1024 / 2 / 4 / 16 / 4096. An override is an explicit
 experiment configuration, recorded in the checkpoint and metrics.
