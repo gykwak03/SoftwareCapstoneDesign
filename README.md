@@ -129,8 +129,12 @@ python extract_tokens.py --manifest data/aibl_volumes.csv \
 
 The manifest has exactly `image_id,path`. Paths can be NIfTI volumes or single-series
 DICOM folders. Automatic discovery rejects ambiguous matches and missing images;
-resolve these using an explicit manifest. A DICOM directory must convert into
-exactly one 3D volume. MRI geometry must be preserved in NIfTI; arbitrary `.npy`
+resolve these using an explicit manifest. A DICOM directory must identify one
+3D series. If dcm2niix reports uneven slice spacing and emits both that series
+and its equal-spacing `_Eq` copy, extraction and inference use the corrected
+volume. The cache records `dicom_spacing_equalized` for those images. Distinct
+series still fail with the image ID and output filenames. MRI geometry must be
+preserved in NIfTI; arbitrary `.npy`
 volumes without an affine are not silently accepted.
 
 The extractor calls the official strict local loader, freezes the encoder and

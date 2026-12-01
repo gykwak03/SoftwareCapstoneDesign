@@ -43,7 +43,7 @@ class ParallelExtractionTests(unittest.TestCase):
             atomic_json(root / ".pending-token.json", {"image_id": "I1", "entry": tasks[1][3]})
             args = SimpleNamespace(output=root, checkpoint=root, storage_dtype="float16", resume=True)
 
-            with patch("extract_tokens.TokenWorker.encode", return_value=(np.zeros((2, 3), dtype="float16"), 0.2)) as encode:
+            with patch("extract_tokens.TokenWorker.encode", return_value=(np.zeros((2, 3), dtype="float16"), 0.2, True)) as encode:
                 export_locked(args, volumes, provenance, ["cpu"])
 
             encode.assert_called_once_with(tasks[2][1], "I2")
@@ -53,6 +53,7 @@ class ParallelExtractionTests(unittest.TestCase):
             self.assertEqual(final["images"]["I0"], tasks[0][3])
             self.assertEqual(final["images"]["I1"], tasks[1][3])
             self.assertEqual(final["images"]["I2"]["sha256"], digest(tasks[2][2]))
+            self.assertTrue(final["images"]["I2"]["dicom_spacing_equalized"])
             self.assertFalse((root / ".pending-token.json").exists())
             backup, = root.glob(".interrupted-*/I2.npy")
             self.assertEqual(digest(backup), tasks[2][3]["sha256"])

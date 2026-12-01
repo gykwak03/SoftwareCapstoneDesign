@@ -58,7 +58,7 @@ def predict(args):
                 for index, (identifier, path) in enumerate(volumes):
                     started = time.perf_counter()
                     with tempfile.TemporaryDirectory(prefix="aibl-predict-series-") as temporary:
-                        source = convert_dicom(path, Path(temporary)) if path.is_dir() else path
+                        source = convert_dicom(path, Path(temporary), image_id=identifier) if path.is_dir() else path
                         if not source.name.lower().endswith((".nii", ".nii.gz")):
                             raise ValueError("prediction requires NIfTI or a DICOM series")
                         sample = augment(preprocess({"image": str(source)}))["image"]

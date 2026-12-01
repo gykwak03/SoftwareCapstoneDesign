@@ -18,6 +18,7 @@ from aibl_cohort import IMAGE_ID
 
 DEFAULT_CHECKPOINT = "/data/gykwak03/models/neuro-jepa-base"
 PREPROCESS_VERSION = "official-neurojepa-loading-vit3d-test-v1"
+DICOM_EQUALIZED_OUTPUTS = {f"scan_Eq{suffix}{ext}" for suffix in ("", "_1") for ext in (".nii", ".nii.gz")}
 
 def digest(path):
     with Path(path).open("rb") as stream:
@@ -97,15 +98,46 @@ def spatial_tokens(output):
         raise ValueError("non-finite Neuro-JEPA tokens")
     return values[0]
 
-def convert_dicom(source, destination):
-    completed = subprocess.run(["dcm2niix", "-z", "y", "-b", "n", "-f", "scan", "-o", str(destination), str(source)],
-                               capture_output=True, text=True, check=False)
+def convert_dicom(source, destination, *, image_id=None):
+    label = image_id if image_id is not None else source.name
+    try:
+        completed = subprocess.run(["dcm2niix", "-z", "y", "-b", "n", "-f", "scan", "-o", str(destination), str(source)],
+                                   capture_output=True, text=True, check=False)
+    except OSError as error:
+        raise ValueError(f"{label}: could not run dcm2niix: {error}") from error
+    log = completed.stdout.splitlines() + completed.stderr.splitlines()
+    diagnostic = "\n".join(log[-10:])
     if completed.returncode:
-        raise ValueError("dcm2niix failed; inspect the source series and converter installation")
-    volumes = list(destination.glob("*.nii.gz")) + list(destination.glob("*.nii"))
-    if len(volumes) != 1:
-        raise ValueError("DICOM entry produced multiple/no volumes; manifest must identify one MRI series")
-    return volumes[0]
+        raise ValueError(f"{label}: dcm2niix exited with code {completed.returncode}\n{diagnostic}")
+    volumes = sorted([*destination.glob("*.nii.gz"), *destination.glob("*.nii")])
+    if len(volumes) == 1:
+        return volumes[0]
+
+    # dcm2niix can write both the original grid and an interpolated, equal-spacing
+    # copy for one DICOM series (nii_saveNII3Deq). Preserve the old single-output path.
+    files = {path.name for path in volumes}
+    conversions = [line for line in log if "Convert " in line and " DICOM as " in line]
+    varying_spacing = any("interslice distance varies" in line.lower() for line in log)
+    for equalized_name in sorted(files & DICOM_EQUALIZED_OUTPUTS):
+        extension = ".nii.gz" if equalized_name.endswith(".nii.gz") else ".nii"
+        if files == {f"scan{extension}", equalized_name} and len(conversions) == 1 and varying_spacing:
+            corrected = destination / equalized_name
+            validate_equalized_volume(corrected, destination / f"scan{extension}", label)
+            print(f"{label}: dcm2niix selected equal-spacing volume {corrected.name}", flush=True)
+            return corrected
+    raise ValueError(f"{label}: dcm2niix produced {len(volumes)} NIfTI files ({', '.join(sorted(files)) or 'none'}); "
+                     f"expected one MRI series\n{diagnostic}")
+
+
+def validate_equalized_volume(corrected, original, label):
+    import nibabel as nib
+    import numpy as np
+
+    image = nib.load(corrected)
+    original_shape = nib.load(original).shape
+    if (len(image.shape) != 3 or image.shape[:2] != original_shape[:2] or min(image.shape) < 2
+            or not np.isfinite(image.affine).all() or abs(np.linalg.det(image.affine[:3, :3])) < 1e-8):
+        raise ValueError(f"{label}: equal-spacing NIfTI has invalid 3D geometry")
 
 class TokenWorker:
     def __init__(self, checkpoint, device, storage_dtype):
@@ -125,8 +157,10 @@ class TokenWorker:
             return identifier, None, None
         if destination.exists():
             raise ValueError(f"untracked token file: {identifier}")
-        array, elapsed = self.encode(source, identifier)
+        array, elapsed, equalized = self.encode(source, identifier)
         entry = {"shape": list(array.shape), "source_sha256": input_hash, "encoder_seconds": elapsed}
+        if equalized:
+            entry["dicom_spacing_equalized"] = True
         return identifier, array, entry
 
     def encode(self, source, identifier):
@@ -140,7 +174,9 @@ class TokenWorker:
             self.encoder = load_neurojepa(self.checkpoint, device)
             self.preprocess, self.augment, self.shape = build_preprocess(self.checkpoint)
         with torch.inference_mode(), tempfile.TemporaryDirectory(prefix="aibl-series-") as temporary:
-            volume_path = convert_dicom(source, Path(temporary)) if source.is_dir() else source
+            is_dicom = source.is_dir()
+            volume_path = convert_dicom(source, Path(temporary), image_id=identifier) if is_dicom else source
+            equalized = is_dicom and volume_path.name in DICOM_EQUALIZED_OUTPUTS
             if not volume_path.name.lower().endswith((".nii", ".nii.gz")):
                 raise ValueError("supply NIfTI volumes or single-series DICOM directories; affine is required")
             sample = self.augment(self.preprocess({"image": str(volume_path)}))
@@ -157,7 +193,7 @@ class TokenWorker:
             array = tokens.float().cpu().numpy().astype(self.storage_dtype)
         if not np.isfinite(array).all():
             raise ValueError("token overflow in selected storage dtype; use float32")
-        return array, elapsed
+        return array, elapsed, equalized
 
 
 def init_worker(checkpoint, device, storage_dtype):
