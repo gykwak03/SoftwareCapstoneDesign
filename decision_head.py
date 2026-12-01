@@ -1,5 +1,10 @@
-"""Single-pass AIBL decision head on frozen MRI encoder tokens."""
+"""CLEF JointSchemaHead architecture adapted to MRI memory and frozen schema text.
 
+Architecture source: Cloudflare/clef joint_schema_model.py (Apache-2.0).
+LLM hidden states and LM output embeddings are replaced by Neuro-JEPA spatial
+tokens and frozen text representations. This does not load CLEF's LLM weights.
+"""
+import math
 import numpy as np
 import torch
 from torch import nn
@@ -7,72 +12,169 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
-from aibl_cohort import CDR
-
-
-class DecisionHead(nn.Module):
-    def __init__(self, input_width, hidden_width=64):
+class EvidenceRoutingLayer(nn.Module):
+    def __init__(self, width, heads, feedforward, dropout=0.):
         super().__init__()
-        self.projection = nn.Linear(input_width, hidden_width)
-        self.queries = nn.Parameter(torch.randn(3, hidden_width) * 0.02)
-        self.attention = nn.MultiheadAttention(hidden_width, num_heads=4, batch_first=True)
-        self.norm = nn.LayerNorm(hidden_width)
-        self.condition = nn.Linear(hidden_width, 2)
-        self.subtype = nn.Linear(hidden_width, 2)
-        self.cdr = nn.Linear(hidden_width, 2 * len(CDR))
+        self.query_norm = nn.LayerNorm(width)
+        self.memory_norm = nn.LayerNorm(width)
+        self.attention = nn.MultiheadAttention(width, heads, dropout=dropout, batch_first=True)
+        self.feedforward_norm = nn.LayerNorm(width)
+        self.feedforward = nn.Sequential(nn.Linear(width, feedforward), nn.GELU(), nn.Dropout(dropout),
+                                         nn.Linear(feedforward, width), nn.Dropout(dropout))
+        self.dropout = nn.Dropout(dropout)
 
-    def forward(self, tokens, padding_mask):
-        encoded = self.projection(tokens)
-        queries = self.queries.unsqueeze(0).expand(tokens.shape[0], -1, -1)
-        attended, _ = self.attention(
-            queries, encoded, encoded, key_padding_mask=padding_mask, need_weights=False
-        )
-        condition, diagnosis, severity = self.norm(queries + attended).unbind(dim=1)
-        return self.condition(condition), self.subtype(diagnosis), self.cdr(severity).reshape(-1, 2, len(CDR))
+    def forward(self, queries, memory, padding_mask):
+        normalized = self.memory_norm(memory)
+        routed, _ = self.attention(self.query_norm(queries), normalized, normalized,
+                                   key_padding_mask=padding_mask, need_weights=False)
+        queries = queries + self.dropout(routed)
+        return queries + self.feedforward(self.feedforward_norm(queries))
 
+class JointSchemaHead(nn.Module):
+    def __init__(self, input_width, text_width, width=1024, routing_layers=2,
+                 layers=4, heads=16, feedforward=4096, dropout=0.):
+        super().__init__()
+        if min(width, input_width, text_width, heads, feedforward) < 1 or width % heads or min(routing_layers, layers) < 1:
+            raise ValueError("invalid JointSchemaHead dimensions")
+        self.config = dict(input_width=input_width, text_width=text_width, width=width, routing_layers=routing_layers,
+                           layers=layers, heads=heads, feedforward=feedforward, dropout=dropout)
+        self.hidden_norm = nn.LayerNorm(input_width)
+        self.memory_projection = nn.Linear(input_width, width, bias=False)
+        self.global_projection = nn.Linear(input_width, width, bias=False)
+        self.question_projection = nn.Linear(text_width, width, bias=False)
+        self.option_question_projection = nn.Linear(text_width, width, bias=False)
+        self.option_context_projection = nn.Linear(text_width, width, bias=False)
+        self.option_lexical_projection = nn.Linear(text_width, width, bias=False)
+        self.type_embedding = nn.Embedding(3, width)
+        self.evidence_layers = nn.ModuleList([
+            EvidenceRoutingLayer(width, heads, feedforward, dropout) for _ in range(routing_layers)])
+        self.option_summary_norm = nn.LayerNorm(width)
+        self.layers = nn.ModuleList([
+            nn.TransformerDecoderLayer(width, heads, feedforward, dropout, activation="gelu",
+                                       batch_first=True, norm_first=True) for _ in range(layers)])
+        self.field_norm, self.option_norm = nn.LayerNorm(width), nn.LayerNorm(width)
+        self.residual_scorer = nn.Sequential(nn.Linear(4 * width, width), nn.GELU(), nn.Dropout(dropout), nn.Linear(width, 1))
+        self.prior_logit_scale = nn.Parameter(torch.zeros(()))
+        self.joint_logit_scale = nn.Parameter(torch.zeros(()))
+        self.residual_gate = nn.Parameter(torch.zeros(()))
+
+    def forward(self, tokens, padding_mask, question_vectors, contexts, lexical, type_ids):
+        if tokens.ndim != 3 or padding_mask.shape != tokens.shape[:2] or padding_mask.all(dim=1).any():
+            raise ValueError("expected nonempty [batch, tokens, width] MRI memory")
+        hidden = self.hidden_norm(tokens)
+        memory = self.memory_projection(hidden)
+        valid = (~padding_mask).unsqueeze(-1)
+        global_vector = self.global_projection((hidden * valid).sum(1) / valid.sum(1))
+        base_fields = self.question_projection(question_vectors)
+        counts = [len(values) for values in contexts]
+        option_queries = torch.cat([
+            self.option_context_projection(context) + self.option_lexical_projection(words)
+            + self.option_question_projection(question_vectors[i]).unsqueeze(0)
+            for i, (context, words) in enumerate(zip(contexts, lexical))], dim=0)
+        routed = option_queries.unsqueeze(0).expand(tokens.shape[0], -1, -1)
+        for layer in self.evidence_layers:
+            routed = layer(routed, memory, padding_mask)
+        split_options = routed.split(counts, dim=1)
+        summaries = []
+        for field, values in zip(base_fields, split_options):
+            weights = torch.softmax((values * field).sum(-1) / math.sqrt(values.shape[-1]), dim=1)
+            summaries.append((weights.unsqueeze(-1) * values).sum(1))
+        fields = (base_fields.unsqueeze(0) + self.option_summary_norm(torch.stack(summaries, dim=1))
+                  + global_vector.unsqueeze(1) + self.type_embedding(type_ids).unsqueeze(0))
+        for layer in self.layers:
+            fields = layer(fields, memory, memory_key_padding_mask=padding_mask)
+        fields = self.field_norm(fields)
+        outputs = []
+        for i, (values, words) in enumerate(zip(split_options, lexical)):
+            anchor = F.normalize(base_fields[i].unsqueeze(0) + global_vector, dim=-1)
+            word_vectors = F.normalize(self.option_lexical_projection(words), dim=-1)
+            prior = self.prior_logit_scale.clamp(max=math.log(100.)).exp() * (anchor @ word_vectors.T)
+            values = self.option_norm(values)
+            field = fields[:, i:i + 1].expand_as(values)
+            cosine = F.cosine_similarity(field, values, dim=-1)
+            features = torch.cat([field, values, field * values, (field - values).abs()], dim=-1)
+            residual = self.residual_scorer(features).squeeze(-1)
+            outputs.append(prior + self.joint_logit_scale.clamp(max=math.log(100.)).exp() * cosine
+                           + self.residual_gate.tanh() * residual)
+        return outputs
+
+class AIBLDecisionModel(nn.Module):
+    def __init__(self, input_width, schema, **head_config):
+        super().__init__()
+        self.question_ids = list(schema["questions"])
+        self.register_buffer("question_vectors", schema["question_vectors"].clone())
+        self.register_buffer("type_ids", schema["type_ids"].clone())
+        for i, (context, lexical) in enumerate(zip(schema["option_contexts"], schema["option_lexical"])):
+            self.register_buffer(f"context_{i}", context.clone())
+            self.register_buffer(f"lexical_{i}", lexical.clone())
+        self.head = JointSchemaHead(input_width, self.question_vectors.shape[1], **head_config)
+
+    def forward(self, tokens, padding_mask, shuffle_choice_options=False):
+        contexts = [getattr(self, f"context_{i}") for i in range(len(self.question_ids))]
+        lexical = [getattr(self, f"lexical_{i}") for i in range(len(self.question_ids))]
+        permutations = [torch.randperm(len(c), device=c.device) if shuffle_choice_options and self.type_ids[i] == 1
+                        else torch.arange(len(c), device=c.device) for i, c in enumerate(contexts)]
+        outputs = self.head(tokens, padding_mask, self.question_vectors,
+                            [c[p] for c, p in zip(contexts, permutations)],
+                            [c[p] for c, p in zip(lexical, permutations)], self.type_ids)
+        return {key: values[:, p.argsort()] for key, values, p in zip(self.question_ids, outputs, permutations)}
 
 class TokenDataset(Dataset):
     def __init__(self, scans, feature_dir, width=None):
-        self.scans = scans
-        self.feature_dir = feature_dir
+        self.scans, self.feature_dir = scans, feature_dir
         self.width = width if width is not None else self.read_tokens(scans[0]).shape[1]
 
     def read_tokens(self, scan):
         path = self.feature_dir / f"{scan.image_id}.npy"
         values = np.load(path, allow_pickle=False)
-        if values.ndim != 2 or min(values.shape) < 1 or values.dtype.kind != "f":
-            raise ValueError(f"{path}: expected nonempty floating point [tokens, width]")
-        values = values.astype(np.float32, copy=False)
-        if not np.isfinite(values).all():
-            raise ValueError(f"{path}: non-finite encoder tokens")
-        return values
+        if values.ndim != 2 or min(values.shape) < 1 or values.dtype.kind != "f" or not np.isfinite(values).all():
+            raise ValueError(f"{path}: expected finite floating-point [tokens, width]")
+        return values.astype(np.float32, copy=False)
 
     def __len__(self):
         return len(self.scans)
 
     def __getitem__(self, index):
         scan = self.scans[index]
-        tokens = self.read_tokens(scan)
-        if tokens.shape[1] != self.width:
-            raise ValueError(f"{scan.image_id}: expected encoder width {self.width}, got {tokens.shape[1]}")
-        return torch.from_numpy(tokens), scan.diagnosis, scan.cdr
+        values = self.read_tokens(scan)
+        if values.shape[1] != self.width:
+            raise ValueError("inconsistent encoder feature width")
+        return torch.from_numpy(values), torch.tensor(scan.labels)
 
+class NeuroJepaDecisionModel(nn.Module):
+    """One MRI encoder call followed by one joint five-question head call."""
+    def __init__(self, encoder, decision_model):
+        super().__init__()
+        self.encoder = encoder.eval().requires_grad_(False)
+        self.decision_model = decision_model
+
+    def train(self, mode=True):
+        super().train(mode)
+        self.encoder.eval()
+        return self
+
+    def forward(self, volume):
+        with torch.no_grad():
+            output = self.encoder(volume)
+            tokens = output[0] if isinstance(output, (tuple, list)) else output
+        if not isinstance(tokens, torch.Tensor) or tokens.ndim != 3 or tokens.shape[0] != volume.shape[0] or not torch.isfinite(tokens).all():
+            raise ValueError("invalid Neuro-JEPA spatial tokens")
+        mask = torch.zeros(tokens.shape[:2], dtype=torch.bool, device=tokens.device)
+        return self.decision_model(tokens, mask)
 
 def collate(rows):
-    values, diagnosis, cdr = zip(*rows)
+    values, labels = zip(*rows)
     tokens = pad_sequence(values, batch_first=True)
-    lengths = torch.tensor([item.shape[0] for item in values])
-    padding_mask = torch.arange(tokens.shape[1])[None, :] >= lengths[:, None]
-    return tokens, padding_mask, torch.tensor(diagnosis), torch.tensor(cdr)
+    lengths = torch.tensor([len(item) for item in values])
+    mask = torch.arange(tokens.shape[1])[None, :] >= lengths[:, None]
+    return tokens, mask, torch.stack(labels)
 
-
-def decision_loss(outputs, diagnosis, cdr):
-    condition_logits, subtype_logits, cdr_logits = outputs
-    disease = diagnosis > 0
-    observed = cdr >= 0
-    losses = [F.cross_entropy(condition_logits, disease.long())]
-    if disease.any():
-        losses.append(F.cross_entropy(subtype_logits[disease], diagnosis[disease] - 1))
-    if observed.any():
-        losses.append(F.cross_entropy(cdr_logits[observed, diagnosis[observed] - 1], cdr[observed]))
+def decision_loss(outputs, labels, question_ids):
+    losses = []
+    for i, key in enumerate(question_ids):
+        observed = labels[:, i] >= 0
+        if observed.any():
+            losses.append(F.cross_entropy(outputs[key][observed], labels[observed, i]))
+    if not losses:
+        raise ValueError("batch has no observed targets")
     return torch.stack(losses).mean()

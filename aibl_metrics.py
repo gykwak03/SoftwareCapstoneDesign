@@ -1,124 +1,82 @@
-"""Validation-only calibration and predicted-branch AIBL evaluation."""
-
+"""Independent per-question metrics and validation-only temperature scaling."""
 import numpy as np
+from aibl_cohort import CANONICAL, OPTION_IDS
+from scripts.schema import QUESTION_IDS
 
-from aibl_cohort import CDR, DIAGNOSES
-
-
-def softmax(logits, temperature):
-    scaled = np.asarray(logits, dtype=np.float64) / temperature
-    exp = np.exp(scaled - scaled.max(axis=-1, keepdims=True))
+def softmax(logits, temperature=1.):
+    values = np.asarray(logits, dtype=np.float64) / temperature
+    exp = np.exp(values - values.max(axis=-1, keepdims=True))
     return exp / exp.sum(axis=-1, keepdims=True)
 
+def negative_log_likelihood(logits, labels, temperature=1.):
+    values = np.asarray(logits, dtype=np.float64) / temperature
+    return float(np.mean(np.logaddexp.reduce(values, axis=1) - values[np.arange(len(labels)), labels]))
 
-def negative_log_likelihood(logits, labels, temperature=1.0):
-    scaled = np.asarray(logits, dtype=np.float64) / temperature
-    return float(np.mean(np.logaddexp.reduce(scaled, axis=1) - scaled[np.arange(len(labels)), labels]))
+def validation_loss(logits, labels):
+    losses = [negative_log_likelihood(logits[key][mask], labels[mask, i])
+              for i, key in enumerate(QUESTION_IDS) if (mask := labels[:, i] >= 0).any()]
+    if not losses:
+        raise ValueError("validation set has no observed labels")
+    return float(np.mean(losses))
 
-
-def losses_by_branch(logits, diagnosis, cdr):
-    presence, subtype, severity = logits
-    diseased = diagnosis > 0
-    observed_cdr = cdr >= 0
-    return (
-        (presence, diseased.astype(int)),
-        (subtype[diseased], diagnosis[diseased] - 1),
-        (severity[observed_cdr, diagnosis[observed_cdr] - 1], cdr[observed_cdr]),
-    )
-
-
-def fit_temperatures(logits, diagnosis, cdr):
-    candidates = np.unique(np.append(np.geomspace(0.25, 4.0, 49), 1.0))
-    result = []
-    for values, labels in losses_by_branch(logits, diagnosis, cdr):
-        if len(np.unique(labels)) < 2:
-            result.append(1.0)
-        else:
-            result.append(float(min(candidates, key=lambda t: negative_log_likelihood(values, labels, t))))
-    return result
-
-
-def decode(logits, temperatures):
-    presence, subtype, severity = (
-        softmax(values, temperature) for values, temperature in zip(logits, temperatures)
-    )
-    condition = presence.argmax(axis=1)
-    diagnosis = np.where(condition, subtype.argmax(axis=1) + 1, 0)
-    diagnosis_probabilities = np.column_stack((presence[:, 0], presence[:, 1, None] * subtype))
-    # Both CDR branches were scored in the same forward pass. Route using the predicted diagnosis.
-    chosen = severity[np.arange(len(diagnosis)), np.maximum(diagnosis - 1, 0)]
-    cdr = np.where(condition, chosen.argmax(axis=1), -1)
-    return presence, condition, diagnosis_probabilities, diagnosis, cdr
-
+def fit_temperatures(logits, labels):
+    candidates = np.unique(np.append(np.geomspace(.25, 4., 49), 1.))
+    temperatures = {}
+    for i, key in enumerate(QUESTION_IDS):
+        mask = labels[:, i] >= 0
+        selected = labels[mask, i]
+        temperatures[key] = (float(min(candidates, key=lambda t: negative_log_likelihood(logits[key][mask], selected, t)))
+                             if len(np.unique(selected)) >= 2 else 1.)
+    return temperatures
 
 def auroc(labels, scores):
-    positives = int(labels.sum())
-    negatives = len(labels) - positives
+    labels = np.asarray(labels, dtype=bool)
+    positives, negatives = int(labels.sum()), int((~labels).sum())
     if not positives or not negatives:
         return None
     _, inverse, counts = np.unique(scores, return_inverse=True, return_counts=True)
-    average_ranks = counts.cumsum() - (counts - 1) / 2
-    rank_sum = average_ranks[inverse][labels].sum()
-    return float((rank_sum - positives * (positives + 1) / 2) / (positives * negatives))
-
+    ranks = counts.cumsum() - (counts - 1) / 2
+    return float((ranks[inverse][labels].sum() - positives * (positives + 1) / 2) / (positives * negatives))
 
 def calibration_error(correct, confidence, bins=10):
-    bin_ids = np.minimum((confidence * bins).astype(int), bins - 1)
-    return float(sum(
-        selected.mean() * abs(correct[selected].mean() - confidence[selected].mean())
-        for index in range(bins) if (selected := bin_ids == index).any()
-    ))
+    ids = np.minimum((confidence * bins).astype(int), bins - 1)
+    return float(sum(mask.mean() * abs(correct[mask].mean() - confidence[mask].mean())
+                     for i in range(bins) if (mask := ids == i).any()))
 
-
-def classification(labels, prediction, probabilities, names):
+def classification(labels, probabilities, names):
+    if not len(labels):
+        return {"n": 0, "support": dict.fromkeys(names, 0), "accuracy": None,
+                "auroc_ovr": dict.fromkeys(names), "auroc_macro_ovr": None, "ece_10_bins": None}
+    prediction = probabilities.argmax(1)
     support = np.bincount(labels, minlength=len(names))
     matrix = np.zeros((len(names), len(names)), dtype=int)
     np.add.at(matrix, (labels, prediction), 1)
-    true_positives = matrix.diagonal()
-    denominator = support + matrix.sum(axis=0)
-    f1 = (2 * true_positives[support > 0]) / denominator[support > 0]
-    areas = [auroc(labels == index, probabilities[:, index]) for index in range(len(names))]
-    defined_areas = [value for value in areas if value is not None]
-    confidence = probabilities[np.arange(len(labels)), prediction]
-    return {
-        "n": len(labels),
-        "support": dict(zip(names, map(int, support))),
-        "accuracy": float(np.mean(labels == prediction)),
-        "macro_f1": float(f1.mean()),
-        "auroc_ovr": dict(zip(names, areas)),
-        "auroc_macro_ovr": float(np.mean(defined_areas)) if defined_areas else None,
-        "ece_10_bins": calibration_error(labels == prediction, confidence),
-        "brier_multiclass": float(np.mean(np.sum(
-            (probabilities - np.eye(len(names))[labels]) ** 2, axis=1
-        ))),
-        "confusion_matrix": matrix.tolist(),
-    }
+    denominator = support + matrix.sum(0)
+    f1 = 2 * matrix.diagonal()[support > 0] / denominator[support > 0]
+    areas = [auroc(labels == i, probabilities[:, i]) for i in range(len(names))]
+    defined = [x for x in areas if x is not None]
+    return {"n": len(labels), "support": dict(zip(names, map(int, support))),
+            "accuracy": float((labels == prediction).mean()), "macro_f1": float(f1.mean()),
+            "auroc_ovr": dict(zip(names, areas)), "auroc_macro_ovr": float(np.mean(defined)) if defined else None,
+            "auroc_defined_classes": len(defined),
+            "ece_10_bins": calibration_error(labels == prediction, probabilities.max(1)),
+            "brier_multiclass": float(np.mean(np.sum((probabilities - np.eye(len(names))[labels]) ** 2, axis=1))),
+            "negative_log_likelihood": float(-np.log(probabilities[np.arange(len(labels)), labels].clip(1e-15)).mean()),
+            "confusion_matrix": matrix.tolist()}
 
-
-def evaluate(logits, diagnosis, cdr, temperatures):
-    p1, predicted_condition, p2, predicted_diagnosis, predicted_cdr = decode(logits, temperatures)
-    cdr_observed = cdr >= 0
-    cdr_predicted = cdr_observed & (predicted_cdr >= 0)
-    complete = (diagnosis == 0) | cdr_observed
-    correct_path = (predicted_diagnosis == diagnosis) & (predicted_cdr == cdr)
-    points = np.asarray(CDR, dtype=float)
-    return {
-        "stage1_condition": classification(
-            (diagnosis > 0).astype(int), predicted_condition, p1, ("normal", "condition")
-        ),
-        "stage2_diagnosis": classification(diagnosis, predicted_diagnosis, p2, DIAGNOSES),
-        "stage3_disease_cdr": {
-            "n_observed": int(cdr_observed.sum()),
-            "n_with_numeric_prediction": int(cdr_predicted.sum()),
-            "numeric_coverage": float(cdr_predicted.sum() / cdr_observed.sum()) if cdr_observed.any() else None,
-            "exact_accuracy": float(np.mean(predicted_cdr[cdr_observed] == cdr[cdr_observed]))
-            if cdr_observed.any() else None,
-            "mae_on_numeric_predictions": float(np.mean(
-                np.abs(points[predicted_cdr[cdr_predicted]] - points[cdr[cdr_predicted]])
-            )) if cdr_predicted.any() else None,
-        },
-        "fully_observed_path": {
-            "n": int(complete.sum()),
-            "exact_accuracy": float(correct_path[complete].mean()) if complete.any() else None,
-        },
-    }
+def evaluate(logits, labels, temperatures=None):
+    temperatures = temperatures or dict.fromkeys(QUESTION_IDS, 1.)
+    probabilities = {key: softmax(logits[key], temperatures[key]) for key in QUESTION_IDS}
+    predictions = np.column_stack([probabilities[key].argmax(1) for key in QUESTION_IDS])
+    result = {}
+    for i, key in enumerate(QUESTION_IDS):
+        mask = labels[:, i] >= 0
+        result[key] = classification(labels[mask, i], probabilities[key][mask], OPTION_IDS[key])
+        result[key]["n_missing"] = int((~mask).sum())
+        if CANONICAL[key]["type"] == "score":
+            result[key]["ordinal_index_mae"] = float(np.abs(predictions[mask, i] - labels[mask, i]).mean()) if mask.any() else None
+    complete = (labels >= 0).all(1)
+    return {"questions": result,
+            "fully_observed_path": {"n": int(complete.sum()),
+                                    "exact_accuracy": float((predictions[complete] == labels[complete]).all(1).mean()) if complete.any() else None},
+            "condition_diagnosis_inconsistency_rate": float(((predictions[:, 0] == 0) != (predictions[:, 1] != 0)).mean())}

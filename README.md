@@ -1,47 +1,232 @@
-# AIBL single-pass Brain FM decision evaluation
+# Neuro-JEPA + CLEF JointSchemaHead: AIBL evaluation and eleven-cohort questions
 
-This baseline assesses a lightweight Cross-Attention Decision Head on frozen brain MRI encoder tokens. Three learned queries attend to the same tokens in one forward pass. The first decision selects control or condition present, the second selects MCI or AD on the condition branch, and the third uses the predicted diagnosis to select a Global CDR branch. The AIBL benchmark is closed-set. The upstream JSONL also defines questions and choices for other cohorts.
+The question generator covers all eleven metadata cohorts. The first MRI model
+experiment uses AIBL. The implementation follows the professor's A1/A2 answers:
+cohort-specific diagnostic choices, five sampled FOMO choices (one answer plus four
+random distractors), and common assessment questions without diagnosis-based routing.
 
-## Inspect the cohort
+## AIBL questions and labels
 
-Use Python 3.10 or later. Use the v12 AIBL JSONL from the existing mapper, or generate it from the three clinical CSVs with the mapper in this repository.
+Every AIBL scan has the same five questions, including controls:
 
-    python scripts/aibl_mapping.py --metadata-dir /path/to/private/AIBL-metadata \
-      --output data/aibl_v12.jsonl
-    python run_aibl.py inspect --labels data/aibl_v12.jsonl
+| ID | Type | Answers |
+| --- | --- | --- |
+| condition_present | noul | True / False: documented MCI or Alzheimer's disease |
+| diagnosis | choice | CN / MCI / AD only |
+| cdr | score | 0 / 0.5 / 1 / 2 or greater |
+| delayed_recall | score | LDELTOTAL >=10 / 5-9 / 0-4 |
+| mmse | score | MMSCORE 28-30 / 24-27 / 18-23 / below 18 |
 
-The mapper joins the scan list, diagnosis and Global CDR by participant and visit. MCI and AD require valid observed CDR within 90 days of MRI. Normal scans have an explicit not-applicable severity and missing disease scores are masked. The reproducible 70/15/15 split is approximate and groups all visits of each participant. Groups are stratified by their highest observed diagnosis.
+`noul` is CLEF's boolean question type. JSON `null` means the answer is unobserved;
+it does not mean a negative answer or a numerical zero. Choice targets are stable
+semantic IDs. Score targets are zero-based **ordered tier indices**, with the raw
+clinical value and source retained separately. `CDR=2` and `CDR=3` share the last
+tier; their original values remain in provenance.
 
-## Prepare Brain FM tokens
+CN remains a diagnosis answer. A control's observed CDR, delayed recall and MMSE
+are retained, including CN with CDR 0.5. Scores are validated independently even
+when the diagnosis is unknown. AIBL assessment tables join by RID + VISCODE, and
+each assessment separately requires a valid examination date within 90 days of
+MRI (inclusive). `--max-gap-days` explicitly changes this policy. Negative missing
+codes and invalid values are masked, never replaced by zero. This is a clinical
+classification task, not an MRI lesion-presence annotation.
 
-    python -m pip install -r requirements.txt
+The old `aibl-three-stage-v12` JSONL is incompatible and deliberately rejected.
+Regenerate rather than relabeling an old file's version string. The current
+version is `aibl-multi-question-v1`.
 
-Place one floating-point NumPy array of shape [patch tokens, feature width] per scan in a directory, named exactly <Image Data ID>.npy. The width must be the same across scans. The CLI pads variable token counts and masks the padding. The supplied arrays must come from one identified frozen MRI encoder and its prescribed preprocessing.
+## Environment
 
-On Seraph the NAS copy is under /data/gykwak03/AIBL/. Match the actual scan series to the mapper's Image Data ID. Convert DICOM series and prepare each volume according to the selected encoder's orientation, spatial shape, registration and intensity requirements. Supply an image_id,path CSV manifest whose paths are relative to the manifest or absolute. The following example assumes the selected model already has a local TorchScript wrapper that accepts a float32 [B, 1, D, H, W] tensor and returns [B, T, E]. Choose D, H and W from that model's input specification.
+Use Python 3.11+ in a project environment. Install the cluster's appropriate
+CUDA-enabled PyTorch build before these dependencies. CPU PyTorch is sufficient
+for tests, but not the recommended full MRI experiment.
 
-    python extract_tokens.py --manifest data/aibl_volumes.csv \
-      --encoder /path/to/encoder.pt --shape D H W --output features/aibl
+```bash
+python -m pip install -r requirements.txt
+git clone https://github.com/NYUMedML/Neuro-JEPA.git third_party/Neuro-JEPA
+git -C third_party/Neuro-JEPA checkout 2df20d3e0c441d5b591910dac112ddb788dc276b
+python -m pip install --no-deps -e third_party/Neuro-JEPA
+```
 
-The extractor reads prepared 3D .npy or NIfTI volumes. Install nibabel in the environment when using NIfTI. For native encoders with another interface, export the same per-scan token arrays from their own inference pipeline and use those arrays directly. Verify that the checkpoint's pretraining data exclude AIBL before describing the test as external to the Brain FM.
+`--no-deps` uses the inference dependencies above instead of replacing the cluster's
+PyTorch with upstream's training-environment pins. The official code must include
+`load_backbone_from_hf`, which supports a local config + safetensors directory.
+Keep the upstream source checkout pinned for an experiment (`git rev-parse HEAD`).
+NIfTI reading uses MONAI/nibabel. DICOM inputs additionally require `dcm2niix` on PATH.
 
-## Train and evaluate on Seraph
+The downloaded checkpoint is used directly from:
 
-    python run_aibl.py fit --labels data/aibl_v12.jsonl --features features/aibl \
-      --model-id YOUR_ENCODER_AND_CHECKPOINT --output runs/aibl_v1 --device auto
+```text
+/data/gykwak03/models/neuro-jepa-base/config.json
+/data/gykwak03/models/neuro-jepa-base/model.safetensors
+```
 
-Run in a compute allocation permitted by the cluster. The head receives image tokens only. Diagnosis labels and observed CDR values determine the training losses. The held-out evaluation always uses the predicted diagnosis for CDR routing. The validation split selects the checkpoint and fits temperatures. The test split is evaluated with and without those temperatures. Missing token files fail by default. An intentional feature subset can use --allow-missing-features, which reports missing counts while retaining the original participant assignments.
+No TorchScript conversion and no second weight download are required.
 
-| Output | Contents |
+## Generate questions for all cohorts
+
+```bash
+python generate_cohorts.py --metadata-root /path/to/metadata_v2 --output data/typed_v1
+python validate_outputs.py data/typed_v1
+```
+
+Select a subset using `--cohorts AIBL COBRE`, or make the FOMO T1w subset in a
+**different output directory** using `--cohorts FOMO300K --fomo-images t1w`.
+The complete FOMO file and T1w subset overlap and must not be concatenated.
+Outputs are exclusive: existing files are not overwritten. Each output has a
+summary with row count, within-cohort subject count, observed labels and SHA256.
+
+| Cohort | Questions beyond documented condition/group |
 | --- | --- |
-| metrics.json | Split counts, raw and calibrated test performance, AUROC, macro F1, ECE and Brier scores for the first two stages, CDR coverage and MAE, and full-path exact accuracy |
-| decision_head.pt | Model weights, input feature width and calibration temperatures |
-| split_ids.json | Image IDs used for each participant-disjoint split |
+| AIBL | CDR, delayed recall, MMSE; common across CN/MCI/AD |
+| ADNI | Diagnosis only; no invented CDR or protein biomarker labels |
+| FOMO300K | Five diagnostic options, explicit dementia category and WHO grade when recorded |
+| NYUMets | Primary cancer, matched initial metastasis count; no inferred MRI tumor volume |
+| PPMI | Recorded GDS-15 depressive symptom score, not Parkinson motor severity |
+| CANDI | Four documented groups, including bipolar psychosis subgroups; no fabricated severity |
+| CCNMD | Separate sibling groups; individually validated SAPS/SANS items |
+| COBRE | PANSS total and subscales; conflicting repeated assessments are masked |
+| DecNef | README diagnosis codes, PANSS and BDI-II joined from the supplementary tables |
+| MCICShare | Recorded symptom composites with numeric values retained; no invented severity thresholds |
+| NUSDAST | Four documented groups including siblings; no fabricated symptom scores |
 
-Disease CDR accuracy counts a predicted control as incorrect when CDR is observed. CDR MAE uses scans with an observed score and a numeric prediction, with coverage reported beside it. The full-path metric includes controls and disease scans with a fully observed label path.
+FOMO sampling uses original fine diagnostic labels, not the ten plotting categories.
+Sampling/shuffling is reproducible per record and seed. Unknown diagnosis stays
+unknown and is never inserted as an answer. Boolean and ordered score criteria
+are not shuffled. FOMO's grade-related diagnosis can already contain the same
+information as its grade question; metadata marks these labels as non-independent.
+
+Additional cohorts are subject/visit metadata records until matched to an actual
+image manifest. In particular MCICShare has 213 metadata subjects, while the PDF
+reports 212 locally imaged subjects. Do not call these output counts verified MRI
+sample counts. CCNMD SAPS/SANS item values must be integer 0-5; outliers, fractions
+and missing codes are masked. PANSS total/positive/negative/general ranges are
+30-210 / 7-49 / 7-49 / 16-112. Supplementary or repeated conflicting values are
+masked instead of selecting the first row. Sibling status is retained as a study
+group and does not automatically become a healthy or diseased boolean answer.
+Cross-cohort overlap still requires original-ID and image-inventory reconciliation
+before any future combined training; the current model experiment is AIBL-only.
+
+The supplied metadata_v2 omits the older SOOP acute-stroke confirmation table.
+Those unconfirmed rows remain unobserved rather than being labeled as stroke or
+control. Supply a separately verified table using `--soop-labels /path/to/table.tsv`
+when available; the source and rule are retained in each record.
+
+`scripts/_legacy_*` are internal, reviewed ID-joining adapters for the original
+cohorts. Their old shared requests are replaced by the typed cohort-specific
+requests in the public `generate_cohorts.py` entry point.
+
+## Prepare AIBL images and Neuro-JEPA tokens
+
+```bash
+python run_aibl.py inspect --labels data/typed_v1/AIBL.jsonl
+python prepare_aibl_manifest.py --labels data/typed_v1/AIBL.jsonl \
+  --image-root /data/gykwak03/AIBL --output data/aibl_volumes.csv
+python extract_tokens.py --manifest data/aibl_volumes.csv \
+  --checkpoint /data/gykwak03/models/neuro-jepa-base \
+  --output features/aibl_neurojepa_base
+```
+
+The manifest has exactly `image_id,path`. Paths can be NIfTI volumes or single-series
+DICOM folders. Automatic discovery rejects ambiguous matches and missing images;
+resolve these using an explicit manifest. A DICOM directory must convert into
+exactly one 3D volume. MRI geometry must be preserved in NIfTI; arbitrary `.npy`
+volumes without an affine are not silently accepted.
+
+The extractor calls the official strict local loader, freezes the encoder and
+uses official `loading_transforms` + `vit3d_transforms(mode='test')`. This includes
+RAS orientation, 1 mm resampling, intensity scaling, foreground handling and the
+configured spatial shape. It does not add a separate MNI registration step.
+The tuple `(feature_tokens, moe_scores)` is handled and **spatial tokens** are
+saved, not a pooled vector. The cache records config/checkpoint hashes, preprocessing
+identity, per-array hashes, token shape and encoder time. `--resume` verifies existing
+arrays and accepts only identical extraction provenance. The training runner checks
+the completed cache and each selected token file's fingerprint.
+
+## Encode schema text and train the head
+
+```bash
+python schema_text.py --output features/aibl_schema_minilm.pt
+python run_aibl.py fit --labels data/typed_v1/AIBL.jsonl \
+  --features features/aibl_neurojepa_base \
+  --schema-embeddings features/aibl_schema_minilm.pt \
+  --output runs/aibl_neurojepa_clef_v1 --device auto
+```
+
+Question/option representations use a separately frozen MiniLM text encoder,
+downloaded once or supplied as a local directory via `--text-model`. Only schema
+text is encoded; patient identifiers and clinical answers are not input. The
+current benchmark is image-only and does not consume age, sex or APOE. These fields
+are not silently mixed into the image baseline.
+
+The head preserves CLEF's option Evidence Routing, weighted question summaries,
+question-type embeddings, joint Transformer Decoder and option scoring. Neuro-JEPA
+tokens replace LLM memory and MiniLM representations replace LLM text states.
+This is an **MRI adaptation of the architecture**, not direct reuse of CLEF's
+Qwen backbone or pretrained head weights. See [source attribution](THIRD_PARTY.md).
+
+Defaults retain width 1024, routing 2, decoder 4, attention heads 16 and FFN 4096.
+Batch size defaults to 4. Explicit dimension overrides are recorded in the run.
+Actual VRAM and throughput on A2000 12 GB / RTX 3090 must be measured on the server.
+The text encoder is absent from the training graph after its embeddings are cached.
+The default MRI-adapted head has about 99.7 million trainable parameters; it is
+not a reduced-width variant. Cached frozen image tokens avoid storing encoder
+activations during head training.
+
+All five answers are computed jointly in one forward call. Each question has an
+independently masked loss and Softmax. No diagnosis is supplied to select a CDR
+branch. Choice-option permutations are restored to semantic IDs and tested for
+equivariance; score order stays fixed. Patient-level 70/15/15 splits keep all visits
+together. The validation set selects the checkpoint and fits a temperature for
+each question; test labels are not used to tune either.
+
+The report includes each question's support, AUROC, ECE, Brier score, F1, confusion
+matrix, and ordered-tier error for score questions. Undefined AUROC classes are
+reported as null. The fully observed five-answer accuracy and condition/diagnosis
+inconsistency are reported separately. CDR 2+ error is a tier-index error, not an
+unjustified raw CDR estimate. Timing and peak GPU allocation for cached-token head
+training are labeled separately from MRI encoding time.
+
+Inside an allocated Seraph compute job, the same steps can be run with:
+
+```bash
+METADATA_ROOT=/path/to/metadata_v2 IMAGE_ROOT=/data/gykwak03/AIBL \
+  bash scripts/run_seraph.sh
+```
+
+Choose a new `RUN_DIR` for a new experiment. Existing outputs are protected.
+The script defaults to `DEVICE=cuda`, so missing GPU allocation fails clearly.
+It finishes with a ten-volume runtime benchmark; those predictions are not an
+additional held-out accuracy evaluation.
+
+For complete MRI-to-answer inference after training:
+
+```bash
+python predict_aibl.py --head runs/aibl_neurojepa_clef_v1/decision_head.pt \
+  --checkpoint /data/gykwak03/models/neuro-jepa-base \
+  --manifest data/aibl_volumes.csv --output runs/aibl_predictions.jsonl --device cuda
+```
+
+This calls the frozen Neuro-JEPA encoder and joint head once per MRI and writes
+five calibrated answers with per-option probabilities. It verifies the training
+checkpoint/config and upstream implementation fingerprints. The runtime sidecar
+separates preprocessing and encoder-plus-head time, and records combined peak
+GPU allocation/reservation, GPU name and total VRAM at batch size one. Peak GPU
+allocation is process tensor usage; other processes and driver overhead can
+consume additional VRAM.
 
 ## Verification
 
-    python -m unittest discover -s tests -v
+```bash
+python -m unittest discover -s tests -v
+```
 
-The tests use synthetic records and tokens. Keep MRI files, metadata, features and run outputs in the research storage.
+Tests cover normal scores, independent missingness, exact tier boundaries, 90-day
+matching, schema/choice identity, FOMO distractors, participant splits, masking,
+padding invariance, option permutation, inter-question interaction, backward
+gradients, official loader arguments/tuple outputs, and a one-epoch synthetic-token
+fit with all five metric sets. An integration test also loads a synthetic tiny
+checkpoint through the official code, preprocesses a NIfTI, exports/resumes its
+tokens, and runs complete MRI-to-five-answer inference. These are not tests of
+the downloaded Base weights or measurements of MRI diagnostic performance.
+Keep metadata, images, pretrained weights, caches and runs out of Git.

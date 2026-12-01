@@ -1,116 +1,90 @@
-"""Read AIBL v12 labels and split by participant."""
-
+"""Read typed AIBL labels and split all visits of a participant together."""
 import json
 import random
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from scripts.schema import AIBL_VERSION, QUESTION_IDS, aibl_questions, options, schema_hash, validate_record
 
-DIAGNOSES = ("normal", "MCI", "AD")
-CDR = (0, 0.5, 1, 2, 3)
-NOT_APPLICABLE = "해당 없음"
-SCHEMA = "aibl-three-stage-v12"
+SCHEMA = AIBL_VERSION
 IMAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
-
+CANONICAL = aibl_questions()
+OPTION_IDS = {key: tuple(dict(options(q))) for key, q in CANONICAL.items()}
 
 @dataclass(frozen=True)
 class Scan:
     image_id: str
     group: str
-    diagnosis: int
-    cdr: int
+    labels: tuple
 
-
-def read_scans(path):
-    scans = []
-    seen = set()
-    with path.open(encoding="utf-8-sig") as stream:
-        for line_number, line in enumerate(stream, 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-                scan = parse_scan(row)
-                if scan.image_id in seen:
-                    raise ValueError("duplicate image_id")
-            except (KeyError, TypeError, ValueError) as error:
-                raise ValueError(f"{path}:{line_number}: {error}") from error
-            scans.append(scan)
-            seen.add(scan.image_id)
-    if not scans:
-        raise ValueError(f"{path}: no AIBL records")
-    return sorted(scans, key=lambda scan: scan.image_id)
-
-
-def target_value(targets, name):
-    target = targets[name]
-    value = target["value"]
-    if type(target["observed"]) is not bool or target["observed"] != (value is not None):
-        raise ValueError(f"inconsistent observed flag in {name}")
-    return value
-
+    @property
+    def diagnosis(self):
+        return self.labels[1]
 
 def parse_scan(row):
     if row["schema_version"] != SCHEMA:
-        raise ValueError(f"expected {SCHEMA}")
-    metadata = row["metadata"]
-    image_id = metadata["image_id"]
-    subject = metadata["subject_id"]
-    group = metadata["split_group"]
-    if not IMAGE_ID.fullmatch(image_id) or row["id"] != f"AIBL:{image_id}":
+        raise ValueError(f"expected {SCHEMA}; regenerate labels with scripts/aibl_mapping.py")
+    validate_record(row)
+    if schema_hash(row["request"]["questions"]) != schema_hash(CANONICAL):
+        raise ValueError("AIBL question semantics or ordered score criteria differ from the training schema")
+    meta = row["metadata"]
+    image_id, subject, group = meta["image_id"], meta["subject_id"], meta["split_group"]
+    if not isinstance(image_id, str) or not IMAGE_ID.fullmatch(image_id) or row["id"] != f"AIBL:{image_id}":
         raise ValueError("invalid AIBL image ID")
     if not isinstance(subject, str) or not subject or group != f"AIBL:{subject}":
         raise ValueError("split_group must match the AIBL participant ID")
+    values = [row["targets"][key]["value"] for key in QUESTION_IDS]
+    condition, diagnosis = values[:2]
+    if condition is not None and diagnosis is not None and condition != (diagnosis != "CN"):
+        raise ValueError("inconsistent clinical condition and diagnosis")
+    labels = []
+    for key, value in zip(QUESTION_IDS, values):
+        if value is None:
+            labels.append(-1)
+        else:
+            identifier = str(value).lower() if type(value) is bool else str(value)
+            labels.append(OPTION_IDS[key].index(identifier))
+    return Scan(image_id, group, tuple(labels))
 
-    targets = row["targets"]
-    condition = target_value(targets, "stage1_condition_present")
-    diagnosis = target_value(targets, "stage2_diagnosis")
-    severity = target_value(targets, "stage3_severity")
-    if condition is None and diagnosis is None and severity is None:
-        return Scan(image_id, group, -1, -1)
-    if condition is False and diagnosis == severity == NOT_APPLICABLE:
-        return Scan(image_id, group, 0, -1)
-    if condition is not True or diagnosis not in DIAGNOSES[1:]:
-        raise ValueError("inconsistent AIBL condition and diagnosis")
-    if severity is not None and (type(severity) is not int or not 0 <= severity < len(CDR)):
-        raise ValueError("invalid Global CDR option index")
-    return Scan(image_id, group, DIAGNOSES.index(diagnosis), -1 if severity is None else severity)
-
+def read_scans(path):
+    scans, seen = [], set()
+    with path.open(encoding="utf-8-sig") as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                scan = parse_scan(json.loads(line))
+                if scan.image_id in seen:
+                    raise ValueError("duplicate image ID")
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"{path}:{number}: {error}") from error
+            scans.append(scan)
+            seen.add(scan.image_id)
+    if not scans:
+        raise ValueError("no AIBL records")
+    return sorted(scans, key=lambda item: item.image_id)
 
 def split_scans(scans, seed):
-    """Use each participant's highest observed group to stratify the split."""
-    group_diagnosis = {}
+    grouped = {}
     for scan in scans:
-        group_diagnosis[scan.group] = max(scan.diagnosis, group_diagnosis.get(scan.group, -1))
+        grouped[scan.group] = max(scan.diagnosis, grouped.get(scan.group, -1))
     strata = defaultdict(list)
-    for group, diagnosis in sorted(group_diagnosis.items()):
+    for group, diagnosis in sorted(grouped.items()):
         strata[diagnosis].append(group)
-
-    randomizer = random.Random(seed)
-    membership = {}
+    rng, membership = random.Random(seed), {}
     for diagnosis in sorted(strata):
         groups = strata[diagnosis]
-        randomizer.shuffle(groups)
-        holdout = max(1, round(0.15 * len(groups))) if len(groups) >= 3 else 0
-        for index, group in enumerate(groups):
-            if index < holdout:
-                membership[group] = "test"
-            elif index < 2 * holdout:
-                membership[group] = "validation"
-            else:
-                membership[group] = "train"
-    splits = {name: [] for name in ("train", "validation", "test")}
+        rng.shuffle(groups)
+        holdout = max(1, round(.15 * len(groups))) if len(groups) >= 3 else 0
+        for i, group in enumerate(groups):
+            membership[group] = "test" if i < holdout else "validation" if i < 2 * holdout else "train"
+    result = {name: [] for name in ("train", "validation", "test")}
     for scan in scans:
-        splits[membership[scan.group]].append(scan)
-    return splits
-
+        result[membership[scan.group]].append(scan)
+    return result
 
 def cohort_counts(scans):
-    labels = Counter(scan.diagnosis for scan in scans)
-    return {
-        "scans": len(scans),
-        "participants": len({scan.group for scan in scans}),
-        "diagnosis": {name: labels[index] for index, name in enumerate(DIAGNOSES)},
-        "unobserved_diagnosis": labels[-1],
-        "observed_disease_cdr": sum(scan.cdr >= 0 for scan in scans),
-    }
+    return {"scans": len(scans), "participants": len({s.group for s in scans}),
+            "questions": {key: {"observed": sum(s.labels[i] >= 0 for s in scans),
+                                "support": dict(Counter(OPTION_IDS[key][s.labels[i]] for s in scans if s.labels[i] >= 0))}
+                          for i, key in enumerate(QUESTION_IDS)}}
