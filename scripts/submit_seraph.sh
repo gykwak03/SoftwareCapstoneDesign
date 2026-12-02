@@ -22,7 +22,7 @@ if [[ ! -x "$PYTHON" ]]; then
   exit 2
 fi
 if [[ "$*" == --head-only ]]; then
-  "$PYTHON" - "$PROJECT" <<'PY'
+  "$PYTHON" - "$PROJECT" "${AIBL_HEAD:-clef}" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -31,7 +31,10 @@ project = Path(sys.argv[1])
 manifest = project / "features/aibl_neurojepa_base/feature_manifest.json"
 if not manifest.is_file() or json.loads(manifest.read_text(encoding="utf-8")).get("finalized") is not True:
     raise SystemExit("The AIBL token cache is incomplete. Finish extraction before submitting head training.")
-for name in ("data/typed_v1/AIBL.jsonl", "features/aibl_schema_minilm.pt"):
+required = ["data/typed_v1/AIBL.jsonl"]
+if sys.argv[2] == "clef":
+    required.append("features/aibl_schema_minilm.pt")
+for name in required:
     if not (project / name).is_file():
         raise SystemExit(f"Missing head training input: {name}")
 PY

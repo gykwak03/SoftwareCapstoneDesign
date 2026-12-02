@@ -11,6 +11,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
+from scripts.schema import QUESTION_IDS
 
 CLEF_SCORING = "clef_sigmoid"
 LEGACY_SCORING = "legacy_tanh"
@@ -129,10 +130,24 @@ class AIBLDecisionModel(nn.Module):
                             [c[p] for c, p in zip(lexical, permutations)], self.type_ids)
         return {key: values[:, p.argsort()] for key, values, p in zip(self.question_ids, outputs, permutations)}
 
+class AIBLLinearDiagnosisModel(nn.Module):
+    """Linear baseline on the mean of the valid frozen MRI tokens."""
+    def __init__(self, input_width, num_classes):
+        super().__init__()
+        self.config = dict(input_width=input_width, num_classes=num_classes)
+        self.classifier = nn.Linear(input_width, num_classes)
+
+    def forward(self, tokens, padding_mask, shuffle_choice_options=False):
+        valid = (~padding_mask).unsqueeze(-1)
+        pooled = tokens.masked_fill(~valid, 0).sum(1) / valid.sum(1)
+        return {"diagnosis": self.classifier(pooled)}
+
 class TokenDataset(Dataset):
-    def __init__(self, scans, feature_dir, width=None):
+    def __init__(self, scans, feature_dir, width=None, pool_tokens=False):
         self.scans, self.feature_dir = scans, feature_dir
         self.width = width if width is not None else self.read_tokens(scans[0]).shape[1]
+        self.pooled = (np.stack([self.read_tokens(scan).mean(axis=0, keepdims=True) for scan in scans])
+                       if pool_tokens else None)
 
     def read_tokens(self, scan):
         path = self.feature_dir / f"{scan.image_id}.npy"
@@ -146,13 +161,13 @@ class TokenDataset(Dataset):
 
     def __getitem__(self, index):
         scan = self.scans[index]
-        values = self.read_tokens(scan)
+        values = self.read_tokens(scan) if self.pooled is None else self.pooled[index]
         if values.shape[1] != self.width:
             raise ValueError("inconsistent encoder feature width")
         return torch.from_numpy(values), torch.tensor(scan.labels)
 
 class NeuroJepaDecisionModel(nn.Module):
-    """One MRI encoder call followed by one joint five-question head call."""
+    """One MRI encoder call followed by one decision head call."""
     def __init__(self, encoder, decision_model):
         super().__init__()
         self.encoder = encoder.eval().requires_grad_(False)
@@ -179,12 +194,19 @@ def collate(rows):
     mask = torch.arange(tokens.shape[1])[None, :] >= lengths[:, None]
     return tokens, mask, torch.stack(labels)
 
-def decision_loss(outputs, labels, question_ids):
+def decision_loss(outputs, labels, question_ids, diagnosis_weights=None):
     losses = []
-    for i, key in enumerate(question_ids):
+    for key in question_ids:
+        i = QUESTION_IDS.index(key)
         observed = labels[:, i] >= 0
         if observed.any():
-            losses.append(F.cross_entropy(outputs[key][observed], labels[observed, i]))
+            weights = diagnosis_weights if key == "diagnosis" else None
+            logits, targets = outputs[key][observed], labels[observed, i]
+            if weights is None:
+                losses.append(F.cross_entropy(logits, targets))
+            else:
+                # Divide by sample count so weights also affect single-class batches.
+                losses.append(F.cross_entropy(logits, targets, weight=weights, reduction="none").mean())
     if not losses:
         raise ValueError("batch has no observed targets")
     return torch.stack(losses).mean()

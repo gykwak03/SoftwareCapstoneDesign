@@ -29,8 +29,18 @@ LABELS="data/typed_v1/AIBL.jsonl"
 FEATURES="features/aibl_neurojepa_base"
 SCHEMA="features/aibl_schema_minilm.pt"
 if [[ "$HEAD_ONLY" == true ]]; then
+  HEAD="${AIBL_HEAD:-clef}"
+  FIT_OPTIONS=(--head "$HEAD" --seed "${AIBL_SEED:-17}" --epochs "${AIBL_EPOCHS:-25}"
+    --diagnosis-weighting "${AIBL_DIAGNOSIS_WEIGHTING:-none}"
+    --select-by "${AIBL_SELECT_BY:-validation-loss}")
+  if [[ "$HEAD" == clef ]]; then
+    FIT_OPTIONS+=(--schema-embeddings "$SCHEMA")
+  fi
+  if [[ -n ${AIBL_OBJECTIVE:-} ]]; then
+    FIT_OPTIONS+=(--objective "$AIBL_OBJECTIVE")
+  fi
   exec "$PYTHON" run_aibl.py fit --labels "$LABELS" --features "$FEATURES" \
-    --schema-embeddings "$SCHEMA" --output "$RUN_DIR" --device "$DEVICE"
+    --output "$RUN_DIR" --device "$DEVICE" "${FIT_OPTIONS[@]}"
 fi
 METADATA_ROOT="${METADATA_ROOT:?Set METADATA_ROOT to the supplied metadata_v2 directory}"
 if [[ ! -f "$LABELS" ]]; then

@@ -1,4 +1,4 @@
-"""Run complete Neuro-JEPA + joint-head inference and measure combined GPU usage."""
+"""Run complete Neuro-JEPA + decision-head inference and measure combined GPU usage."""
 import argparse
 import json
 import os
@@ -12,17 +12,16 @@ from extract_tokens import (DEFAULT_CHECKPOINT, PREPROCESS_VERSION, read_manifes
 
 def predict(args):
     import torch
-    from decision_head import AIBLDecisionModel, LEGACY_SCORING, NeuroJepaDecisionModel
+    from decision_head import AIBLDecisionModel, AIBLLinearDiagnosisModel, LEGACY_SCORING, NeuroJepaDecisionModel
     if args.output.exists() or args.output.with_suffix(".runtime.json").exists():
         raise ValueError("prediction output exists; choose a new file")
     artifact = torch.load(args.head, map_location="cpu", weights_only=True)
-    if artifact.get("format") != "aibl-joint-schema-head-v1" or artifact.get("label_schema") != AIBL_VERSION:
+    head_format = artifact.get("format")
+    if head_format not in ("aibl-joint-schema-head-v1", "aibl-linear-diagnosis-v1") or artifact.get("label_schema") != AIBL_VERSION:
         raise ValueError("incompatible AIBL head checkpoint")
-    schema = artifact["schema"]
-    if schema.get("schema_hash") != schema_hash(CANONICAL) or schema.get("questions") != list(QUESTION_IDS):
-        raise ValueError("head schema differs from the current five questions")
-    if schema.get("option_ids") != [list(OPTION_IDS[key]) for key in QUESTION_IDS]:
-        raise ValueError("head option order differs from canonical labels")
+    question_ids = artifact.get("trained_questions", list(QUESTION_IDS))
+    if question_ids not in (list(QUESTION_IDS), ["diagnosis"]):
+        raise ValueError("invalid trained questions in the AIBL head checkpoint")
     encoder_info = artifact.get("encoder", {})
     if encoder_info.get("encoder_kind") != "neuro-jepa":
         raise ValueError("head was not trained on verified Neuro-JEPA features")
@@ -33,15 +32,26 @@ def predict(args):
             encoder_info.get("neurojepa_source_sha256") != implementation_fingerprint()):
         raise ValueError("Neuro-JEPA implementation/preprocessing differ from the head's training cache")
     temperatures = artifact["temperatures"]
-    if any(not 0 < temperatures[key] < float("inf") for key in QUESTION_IDS):
+    if any(not 0 < temperatures.get(key, 0) < float("inf") for key in question_ids):
         raise ValueError("invalid calibration temperatures")
     config = dict(artifact["head_config"])
-    # V1 checkpoints saved before scoring was recorded used the residual-only tanh gate.
-    config.setdefault("scoring_mode", LEGACY_SCORING)
-    input_width = config.pop("input_width")
-    if config.pop("text_width") != schema["question_vectors"].shape[1]:
-        raise ValueError("inconsistent text embedding width")
-    head = AIBLDecisionModel(input_width, schema, **config)
+    if head_format == "aibl-linear-diagnosis-v1":
+        if (question_ids != ["diagnosis"] or artifact.get("diagnosis_option_ids") != list(OPTION_IDS["diagnosis"])
+                or config.get("num_classes") != len(OPTION_IDS["diagnosis"])):
+            raise ValueError("linear diagnosis checkpoint differs from canonical diagnosis labels")
+        head = AIBLLinearDiagnosisModel(**config)
+    else:
+        schema = artifact["schema"]
+        if schema.get("schema_hash") != schema_hash(CANONICAL) or schema.get("questions") != list(QUESTION_IDS):
+            raise ValueError("head schema differs from the current five questions")
+        if schema.get("option_ids") != [list(OPTION_IDS[key]) for key in QUESTION_IDS]:
+            raise ValueError("head option order differs from canonical labels")
+        # V1 checkpoints saved before scoring was recorded used the residual-only tanh gate.
+        config.setdefault("scoring_mode", LEGACY_SCORING)
+        input_width = config.pop("input_width")
+        if config.pop("text_width") != schema["question_vectors"].shape[1]:
+            raise ValueError("inconsistent text embedding width")
+        head = AIBLDecisionModel(input_width, schema, **config)
     head.load_state_dict(artifact["state_dict"], strict=True)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
     pipeline = NeuroJepaDecisionModel(load_neurojepa(args.checkpoint, device), head.to(device)).eval()
@@ -83,7 +93,7 @@ def predict(args):
                         torch.cuda.synchronize(device)
                     model_seconds = time.perf_counter() - started
                     answers = {}
-                    for key in QUESTION_IDS:
+                    for key in question_ids:
                         probability = torch.softmax(logits[key].float() / temperatures[key], dim=-1)[0].cpu()
                         option_index = int(probability.argmax())
                         identifier_value = OPTION_IDS[key][option_index]
@@ -108,7 +118,7 @@ def predict(args):
                "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
                "device_total_bytes": torch.cuda.get_device_properties(device).total_memory if device.type == "cuda" else None,
                "head_sha256": digest(args.head), "encoder_checkpoint_sha256": encoder_info["checkpoint_sha256"],
-               "scoring_mode": head.head.scoring_mode,
+               "scoring_mode": config.get("scoring_mode"), "trained_questions": question_ids,
                "preprocess_seconds": total_preprocess, "encoder_and_head_seconds": total_model,
                "encoder_and_head_ms_per_scan": total_model * 1000 / len(volumes),
                "peak_allocated_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,

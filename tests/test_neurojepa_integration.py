@@ -64,7 +64,7 @@ class NeuroJepaIntegrationTests(unittest.TestCase):
         import torch
         from aibl_cohort import OPTION_IDS
         from scripts.schema import AIBL_VERSION, QUESTION_IDS, aibl_questions, schema_hash
-        from decision_head import AIBLDecisionModel, LEGACY_SCORING
+        from decision_head import AIBLDecisionModel, AIBLLinearDiagnosisModel, LEGACY_SCORING
         from predict_aibl import predict
         # Synthetic schema vectors test wiring only; production uses frozen MiniLM.
         counts = [len(OPTION_IDS[key]) for key in QUESTION_IDS]
@@ -100,6 +100,22 @@ class NeuroJepaIntegrationTests(unittest.TestCase):
         self.assertEqual(runtime["scoring_mode"], LEGACY_SCORING)
         self.assertEqual(runtime["scans"], 1)
         self.assertGreater(runtime["encoder_and_head_seconds"], 0.)
+
+        linear = AIBLLinearDiagnosisModel(192, len(OPTION_IDS["diagnosis"]))
+        for name, changes in (
+                ("clef", {}),
+                ("linear", {"format": "aibl-linear-diagnosis-v1", "head_config": linear.config,
+                            "state_dict": linear.state_dict(), "schema": None})):
+            with self.subTest(diagnosis_head=name):
+                args.output = root / f"{name}_diagnosis.jsonl"
+                torch.save({**artifact, **changes, "trained_questions": ["diagnosis"],
+                            "diagnosis_option_ids": list(OPTION_IDS["diagnosis"]),
+                            "temperatures": {"diagnosis": 1.}}, head_path)
+                predict(args)
+                answers = json.loads(args.output.read_text())["answers"]
+                self.assertEqual(list(answers), ["diagnosis"])
+                self.assertEqual(list(answers["diagnosis"]["probabilities"]), list(OPTION_IDS["diagnosis"]))
+
         artifact["encoder"]["checkpoint_sha256"] = "wrong-weight-checksum"
         torch.save(artifact, head_path)
         args.output = root / "rejected.jsonl"
