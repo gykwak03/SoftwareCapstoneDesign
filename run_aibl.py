@@ -11,6 +11,29 @@ from scripts.schema import AIBL_VERSION, QUESTION_IDS
 
 DIAGNOSIS_ONLY = ("diagnosis",)
 CHECKPOINT_METRICS = {"diagnosis-macro-f1": "macro_f1", "diagnosis-balanced-accuracy": "balanced_accuracy"}
+STANDARD_DEFAULTS = dict(batch_size=4, learning_rate=1e-4, weight_decay=.01, width=1024, routing_layers=2,
+                         layers=4, heads=16, feedforward=4096, dropout=0., diagnosis_weighting="none",
+                         select_by="validation-loss", lr_schedule="constant", patience=0)
+COMPACT_DEFAULTS = dict(batch_size=16, learning_rate=5e-5, weight_decay=.05, width=384, routing_layers=1,
+                        layers=1, heads=6, feedforward=1536, dropout=.2, diagnosis_weighting="balanced",
+                        select_by="diagnosis-balanced-accuracy", lr_schedule="warmup-cosine", patience=6)
+
+def set_fit_defaults(args):
+    if args.preset == "compact" and args.head != "clef":
+        raise ValueError("--preset compact requires the CLEF head")
+    defaults = COMPACT_DEFAULTS if args.preset == "compact" else STANDARD_DEFAULTS
+    for key, value in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+    if args.warmup_ratio is None:
+        args.warmup_ratio = .1 if args.lr_schedule == "warmup-cosine" else 0.
+    args.objective = args.objective or ("diagnosis" if args.head == "linear" else "joint")
+
+def cosine_lr_factor(step, total_steps, warmup_steps):
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    progress = min(1., (step - warmup_steps) / max(1, total_steps - warmup_steps - 1))
+    return .1 + .9 * (1. + math.cos(math.pi * progress)) / 2.
 
 def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -91,13 +114,16 @@ def fit(args, splits):
     from schema_text import load_schema
     from decision_head import AIBLDecisionModel, AIBLLinearDiagnosisModel, TokenDataset, collate, decision_loss
     from aibl_metrics import evaluate, fit_temperatures, validation_loss
-    torch.manual_seed(args.seed)
+    train_seed = args.seed if args.train_seed is None else args.train_seed
+    torch.manual_seed(train_seed)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
     linear = args.head == "linear"
     schema = None if linear else load_schema(args.schema_embeddings)
     training = TokenDataset(usable["train"], args.features, pool_tokens=linear)
+    generator = torch.Generator().manual_seed(train_seed) if args.train_seed is not None else None
     loaders = {name: DataLoader(training if name == "train" else TokenDataset(scans, args.features, training.width, linear),
-                                batch_size=args.batch_size, shuffle=name == "train", collate_fn=collate)
+                                batch_size=args.batch_size, shuffle=name == "train", collate_fn=collate,
+                                generator=generator if name == "train" else None)
                for name, scans in usable.items()}
     if linear:
         model = AIBLLinearDiagnosisModel(training.width, len(diagnosis_names))
@@ -111,6 +137,7 @@ def fit(args, splits):
         head_format = "aibl-joint-schema-head-v1"
         head_name = "MRI-adapted CLEF JointSchemaHead"
     model.to(device)
+    trainable_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
     weights = None
     weight_by_class = None
     if args.diagnosis_weighting == "balanced":
@@ -118,22 +145,35 @@ def fit(args, splits):
         weight_by_class = {name: mean_count / diagnosis_counts[name] for name in diagnosis_names}
         weights = torch.tensor(list(weight_by_class.values()), dtype=torch.float32, device=device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
+    total_steps = args.epochs * len(loaders["train"])
+    warmup_steps = min(total_steps - 1, int(total_steps * args.warmup_ratio))
+    scheduler = (torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: cosine_lr_factor(step, total_steps, warmup_steps))
+                 if args.lr_schedule == "warmup-cosine" else None)
     best, best_state, history = (float("inf"), float("inf")), None, []
     checkpoint_metric = CHECKPOINT_METRICS.get(args.select_by)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     started = time.perf_counter()
+    print(f"Training {head_name} ({trainable_parameters:,} parameters), split seed {args.seed}, train seed {train_seed}",
+          flush=True)
     for epoch in range(1, args.epochs + 1):
         model.train()
+        train_loss_sum = torch.zeros((), device=device)
+        starting_lr = optimizer.param_groups[0]["lr"]
         for tokens, mask, labels in loaders["train"]:
             optimizer.zero_grad(set_to_none=True)
             outputs = model(tokens.to(device), mask.to(device), shuffle_choice_options=True)
             loss = decision_loss(outputs, labels.to(device), question_ids, weights)
             if not torch.isfinite(loss):
                 raise ValueError("non-finite training loss")
+            train_loss_sum += len(labels) * loss.detach()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+            ending_lr = optimizer.param_groups[0]["lr"]
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
+        train_loss = train_loss_sum.item() / len(training)
         validation, labels, _ = collect(model, loaders["validation"], device, question_ids)
         loss = validation_loss(validation, labels, question_ids)
         if not math.isfinite(loss):
@@ -142,10 +182,12 @@ def fit(args, splits):
         selection_value = diagnosis[checkpoint_metric] if checkpoint_metric else loss
         score = (-selection_value, diagnosis["negative_log_likelihood"]) if checkpoint_metric else (loss, 0.)
         mci_recall = diagnosis["recall_by_class"]["MCI"]
-        history.append({"epoch": epoch, "validation_loss": loss, "selection_value": selection_value,
+        history.append({"epoch": epoch, "train_loss": train_loss, "validation_loss": loss,
+                        "learning_rate_start": starting_lr, "learning_rate_end": ending_lr,
+                        "selection_value": selection_value,
                         "diagnosis_macro_f1": diagnosis["macro_f1"], "diagnosis_balanced_accuracy": diagnosis["balanced_accuracy"],
                         "mci_recall": mci_recall})
-        progress = f"epoch {epoch:03d} validation loss {loss:.5f}"
+        progress = f"epoch {epoch:03d} train loss {train_loss:.5f} | validation loss {loss:.5f} | lr {ending_lr:.2e}"
         if checkpoint_metric:
             progress += f" | {args.select_by}={selection_value:.5f}"
         if mci_recall is not None:
@@ -153,6 +195,9 @@ def fit(args, splits):
         print(progress, flush=True)
         if score < best:
             best, best_epoch, best_state = score, epoch, copy.deepcopy(model.state_dict())
+        if args.patience and epoch < args.epochs and epoch - best_epoch >= args.patience:
+            print(f"Early stop at epoch {epoch}; restoring epoch {best_epoch} ({args.select_by})", flush=True)
+            break
     if best_state is None:
         raise ValueError("no finite validation checkpoint")
     model.load_state_dict(best_state)
@@ -160,13 +205,16 @@ def fit(args, splits):
     temperatures = fit_temperatures(validation, labels, question_ids)
     logits, labels, seconds = collect(model, loaders["test"], device, question_ids)
     model_name = ("Neuro-JEPA" if provenance["encoder_kind"] == "neuro-jepa" else "Unverified encoder features")
-    recipe = {"head": args.head, "objective": args.objective, "trained_questions": list(question_ids),
+    recipe = {"head": args.head, "preset": args.preset, "objective": args.objective,
+              "trained_questions": list(question_ids), "trainable_parameters": trainable_parameters,
               "diagnosis_weighting": args.diagnosis_weighting, "diagnosis_weights": weight_by_class,
               "select_by": args.select_by, "selected_validation_value": history[best_epoch - 1]["selection_value"],
               "epochs": args.epochs, "batch_size": args.batch_size, "learning_rate": args.learning_rate,
-              "weight_decay": args.weight_decay}
+              "weight_decay": args.weight_decay, "lr_schedule": args.lr_schedule, "warmup_ratio": args.warmup_ratio,
+              "warmup_steps": warmup_steps, "patience": args.patience, "epochs_completed": len(history),
+              "stopped_early": len(history) < args.epochs}
     report = {"model": model_name + " + " + head_name, "head_config": head_config, "training": recipe,
-              "label_schema": AIBL_VERSION, "seed": args.seed, "best_epoch": best_epoch,
+              "label_schema": AIBL_VERSION, "seed": args.seed, "train_seed": train_seed, "best_epoch": best_epoch,
               "labels_sha256": file_hash(args.labels),
               "schema_cache_sha256": file_hash(args.schema_embeddings) if schema is not None else None,
               "text_encoder": {k: schema[k] for k in ("model_id", "revision", "schema_hash")} if schema is not None else None,
@@ -195,28 +243,35 @@ def main():
     for name in ("inspect", "fit"):
         command = commands.add_parser(name)
         command.add_argument("--labels", type=Path, required=True)
-        command.add_argument("--seed", type=int, default=17)
+        command.add_argument("--seed", type=int, default=17, help="participant split seed")
     command.add_argument("--features", type=Path, required=True)
     command.add_argument("--schema-embeddings", type=Path, help="cached MiniLM schema embeddings for the CLEF head")
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--epochs", type=int, default=25)
-    command.add_argument("--batch-size", type=int, default=4)
-    command.add_argument("--learning-rate", type=float, default=1e-4)
-    command.add_argument("--weight-decay", type=float, default=.01)
+    command.add_argument("--train-seed", type=int, help="seed for initialization and batches; defaults to the split seed")
+    command.add_argument("--preset", choices=("standard", "compact"), default="standard",
+                         help="compact sets the regularized 384-wide CLEF head; explicit flags override it")
+    command.add_argument("--batch-size", type=int)
+    command.add_argument("--learning-rate", type=float)
+    command.add_argument("--weight-decay", type=float)
     command.add_argument("--device", default="auto")
-    command.add_argument("--width", type=int, default=1024)
-    command.add_argument("--routing-layers", type=int, default=2)
-    command.add_argument("--layers", type=int, default=4)
-    command.add_argument("--heads", type=int, default=16)
-    command.add_argument("--feedforward", type=int, default=4096)
-    command.add_argument("--dropout", type=float, default=0.)
+    command.add_argument("--width", type=int)
+    command.add_argument("--routing-layers", type=int)
+    command.add_argument("--layers", type=int)
+    command.add_argument("--heads", type=int)
+    command.add_argument("--feedforward", type=int)
+    command.add_argument("--dropout", type=float)
+    command.add_argument("--lr-schedule", choices=("constant", "warmup-cosine"),
+                         help="warmup-cosine decays to 10%% of the peak learning rate")
+    command.add_argument("--warmup-ratio", type=float, help="fraction of optimizer updates used for warmup")
+    command.add_argument("--patience", type=int, help="early stop after this many epochs without improvement; 0 disables it")
     command.add_argument("--head", choices=("clef", "linear"), default="clef",
                          help="linear is a diagnosis baseline using mean-pooled MRI tokens")
     command.add_argument("--objective", choices=("joint", "diagnosis"),
                          help="defaults to joint for CLEF and diagnosis for linear")
-    command.add_argument("--diagnosis-weighting", choices=("none", "balanced"), default="none",
+    command.add_argument("--diagnosis-weighting", choices=("none", "balanced"),
                          help="balanced uses inverse class frequencies from the training split only")
-    command.add_argument("--select-by", choices=("validation-loss", *CHECKPOINT_METRICS), default="validation-loss")
+    command.add_argument("--select-by", choices=("validation-loss", *CHECKPOINT_METRICS))
     command.add_argument("--allow-missing-features", action="store_true")
     command.add_argument("--allow-unverified-features", action="store_true", help="explicit synthetic/legacy cache override")
     args = parser.parse_args()
@@ -226,7 +281,7 @@ def main():
         if args.command == "inspect":
             print(json.dumps({"cohort": cohort_counts(scans), **{name: cohort_counts(s) for name, s in splits.items()}}, indent=2))
         else:
-            args.objective = args.objective or ("diagnosis" if args.head == "linear" else "joint")
+            set_fit_defaults(args)
             if args.head == "linear" and args.objective != "diagnosis":
                 raise ValueError("the linear head supports only --objective diagnosis")
             if args.head == "clef" and args.schema_embeddings is None:
@@ -235,6 +290,10 @@ def main():
                 raise ValueError("epochs, batch size and learning rate must be positive and finite")
             if not 0 <= args.dropout < 1 or not 0 <= args.weight_decay < float("inf"):
                 raise ValueError("invalid dropout or weight decay")
+            if args.patience < 0 or not 0 <= args.warmup_ratio < 1:
+                raise ValueError("patience must be nonnegative and warmup ratio must be in [0, 1)")
+            if args.lr_schedule == "constant" and args.warmup_ratio:
+                raise ValueError("a positive warmup ratio requires --lr-schedule warmup-cosine")
             fit(args, splits)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         parser.exit(2, f"error: {error}\n")

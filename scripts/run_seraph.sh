@@ -30,15 +30,18 @@ FEATURES="features/aibl_neurojepa_base"
 SCHEMA="features/aibl_schema_minilm.pt"
 if [[ "$HEAD_ONLY" == true ]]; then
   HEAD="${AIBL_HEAD:-clef}"
-  FIT_OPTIONS=(--head "$HEAD" --seed "${AIBL_SEED:-17}" --epochs "${AIBL_EPOCHS:-25}"
-    --diagnosis-weighting "${AIBL_DIAGNOSIS_WEIGHTING:-none}"
-    --select-by "${AIBL_SELECT_BY:-validation-loss}")
+  FIT_OPTIONS=(--head "$HEAD" --preset "${AIBL_PRESET:-standard}"
+    --seed "${AIBL_SEED:-17}" --epochs "${AIBL_EPOCHS:-25}")
   if [[ "$HEAD" == clef ]]; then
     FIT_OPTIONS+=(--schema-embeddings "$SCHEMA")
   fi
-  if [[ -n ${AIBL_OBJECTIVE:-} ]]; then
-    FIT_OPTIONS+=(--objective "$AIBL_OBJECTIVE")
-  fi
+  [[ -z ${AIBL_OBJECTIVE:-} ]] || FIT_OPTIONS+=(--objective "$AIBL_OBJECTIVE")
+  [[ -z ${AIBL_DIAGNOSIS_WEIGHTING:-} ]] || FIT_OPTIONS+=(--diagnosis-weighting "$AIBL_DIAGNOSIS_WEIGHTING")
+  [[ -z ${AIBL_SELECT_BY:-} ]] || FIT_OPTIONS+=(--select-by "$AIBL_SELECT_BY")
+  [[ -z ${AIBL_TRAIN_SEED:-} ]] || FIT_OPTIONS+=(--train-seed "$AIBL_TRAIN_SEED")
+  [[ -z ${AIBL_BATCH_SIZE:-} ]] || FIT_OPTIONS+=(--batch-size "$AIBL_BATCH_SIZE")
+  [[ -z ${AIBL_LEARNING_RATE:-} ]] || FIT_OPTIONS+=(--learning-rate "$AIBL_LEARNING_RATE")
+  [[ -z ${AIBL_PATIENCE:-} ]] || FIT_OPTIONS+=(--patience "$AIBL_PATIENCE")
   exec "$PYTHON" run_aibl.py fit --labels "$LABELS" --features "$FEATURES" \
     --output "$RUN_DIR" --device "$DEVICE" "${FIT_OPTIONS[@]}"
 fi
