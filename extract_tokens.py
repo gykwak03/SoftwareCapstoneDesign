@@ -15,10 +15,12 @@ import tempfile
 import time
 from types import SimpleNamespace
 from aibl_cohort import IMAGE_ID
+from dicom_series import normalize_series_number
 
 DEFAULT_CHECKPOINT = "/data/gykwak03/models/neuro-jepa-base"
 PREPROCESS_VERSION = "official-neurojepa-loading-vit3d-test-v1"
 DICOM_EQUALIZED_OUTPUTS = {f"scan_Eq{suffix}{ext}" for suffix in ("", "_1") for ext in (".nii", ".nii.gz")}
+NORMALIZED_SERIES_OUTPUT = "series-number-normalized"
 
 def digest(path):
     with Path(path).open("rb") as stream:
@@ -98,7 +100,7 @@ def spatial_tokens(output):
         raise ValueError("non-finite Neuro-JEPA tokens")
     return values[0]
 
-def convert_dicom(source, destination, *, image_id=None):
+def convert_dicom(source, destination, *, image_id=None, normalize_series=True):
     label = image_id if image_id is not None else source.name
     try:
         completed = subprocess.run(["dcm2niix", "-z", "y", "-b", "n", "-f", "scan", "-o", str(destination), str(source)],
@@ -128,6 +130,19 @@ def convert_dicom(source, destination, *, image_id=None):
     if len(volumes) == 2 and duplicate_volumes(*volumes):
         print(f"{label}: dcm2niix produced two equivalent volumes; selected {volumes[0].name}", flush=True)
         return volumes[0]
+    if len(volumes) > 1 and normalize_series:
+        normalized = destination / "dicom-with-uniform-series-number"
+        expected_shape = normalize_series_number(source, normalized)
+        if expected_shape is not None:
+            import nibabel as nib
+
+            output = destination / NORMALIZED_SERIES_OUTPUT
+            output.mkdir()
+            volume = convert_dicom(normalized, output, image_id=label, normalize_series=False)
+            if sorted(nib.load(volume).shape) != sorted(expected_shape):
+                raise ValueError(f"{label}: normalized DICOM volume does not contain the expected slice grid")
+            print(f"{label}: normalized inconsistent SeriesNumber across one verified DICOM stack", flush=True)
+            return volume
     raise ValueError(f"{label}: dcm2niix produced {len(volumes)} NIfTI files ({', '.join(sorted(files)) or 'none'}); "
                      f"expected one MRI series\n{diagnostic}")
 
@@ -172,10 +187,8 @@ class TokenWorker:
             return identifier, None, None
         if destination.exists():
             raise ValueError(f"untracked token file: {identifier}")
-        array, elapsed, equalized = self.encode(source, identifier)
-        entry = {"shape": list(array.shape), "source_sha256": input_hash, "encoder_seconds": elapsed}
-        if equalized:
-            entry["dicom_spacing_equalized"] = True
+        array, elapsed, conversion = self.encode(source, identifier)
+        entry = {"shape": list(array.shape), "source_sha256": input_hash, "encoder_seconds": elapsed, **conversion}
         return identifier, array, entry
 
     def encode(self, source, identifier):
@@ -191,7 +204,11 @@ class TokenWorker:
         with torch.inference_mode(), tempfile.TemporaryDirectory(prefix="aibl-series-") as temporary:
             is_dicom = source.is_dir()
             volume_path = convert_dicom(source, Path(temporary), image_id=identifier) if is_dicom else source
-            equalized = is_dicom and volume_path.name in DICOM_EQUALIZED_OUTPUTS
+            conversion = {}
+            if is_dicom and volume_path.name in DICOM_EQUALIZED_OUTPUTS:
+                conversion["dicom_spacing_equalized"] = True
+            if is_dicom and volume_path.parent.name == NORMALIZED_SERIES_OUTPUT:
+                conversion["dicom_series_number_normalized"] = True
             if not volume_path.name.lower().endswith((".nii", ".nii.gz")):
                 raise ValueError("supply NIfTI volumes or single-series DICOM directories; affine is required")
             sample = self.augment(self.preprocess({"image": str(volume_path)}))
@@ -208,7 +225,7 @@ class TokenWorker:
             array = tokens.float().cpu().numpy().astype(self.storage_dtype)
         if not np.isfinite(array).all():
             raise ValueError("token overflow in selected storage dtype; use float32")
-        return array, elapsed, equalized
+        return array, elapsed, conversion
 
 
 def init_worker(checkpoint, device, storage_dtype):

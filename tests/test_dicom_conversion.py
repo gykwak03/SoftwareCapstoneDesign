@@ -8,6 +8,7 @@ import nibabel as nib
 import numpy as np
 
 from extract_tokens import convert_dicom
+from dicom_series import is_single_stack
 
 
 class DicomConversionTests(unittest.TestCase):
@@ -57,3 +58,21 @@ class DicomConversionTests(unittest.TestCase):
                 nib.save(nib.Nifti1Image(data + 1, affine), second)
                 with self.assertRaisesRegex(ValueError, "expected one MRI series"):
                     convert_dicom(Path("I1678671"), output)
+
+    def test_inconsistent_series_numbers_require_a_complete_single_stack(self):
+        from pydicom.dataset import Dataset
+        from pydicom.uid import MRImageStorage
+
+        slices = [Dataset(SOPClassUID=MRImageStorage, SOPInstanceUID=f"1.2.3.{i}",
+                          StudyInstanceUID="1.2.4", SeriesInstanceUID="1.2.4.1", FrameOfReferenceUID="1.2.5",
+                          Manufacturer="SIEMENS", Rows=4, Columns=5, PixelSpacing=[1, 1],
+                          SeriesNumber=i, InstanceNumber=i, ImageOrientationPatient=[1, 0, 0, 0, 1, 0],
+                          ImagePositionPatient=[0, 0, i]) for i in (1, 2, 3)]
+        self.assertTrue(is_single_stack(slices))
+
+        slices[1].SeriesInstanceUID = "1.2.4.2"
+        self.assertFalse(is_single_stack(slices))
+
+        slices[1].SeriesInstanceUID = slices[0].SeriesInstanceUID
+        slices[1].ImagePositionPatient = slices[0].ImagePositionPatient
+        self.assertFalse(is_single_stack(slices))

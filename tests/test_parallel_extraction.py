@@ -43,7 +43,8 @@ class ParallelExtractionTests(unittest.TestCase):
             atomic_json(root / ".pending-token.json", {"image_id": "I1", "entry": tasks[1][3]})
             args = SimpleNamespace(output=root, checkpoint=root, storage_dtype="float16", resume=True)
 
-            with patch("extract_tokens.TokenWorker.encode", return_value=(np.zeros((2, 3), dtype="float16"), 0.2, True)) as encode:
+            outcome = (np.zeros((2, 3), dtype="float16"), 0.2, {"dicom_spacing_equalized": True})
+            with patch("extract_tokens.TokenWorker.encode", return_value=outcome) as encode:
                 export_locked(args, volumes, provenance, ["cpu"])
 
             encode.assert_called_once_with(tasks[2][1], "I2")
