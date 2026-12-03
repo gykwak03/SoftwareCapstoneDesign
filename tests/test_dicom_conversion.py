@@ -63,11 +63,17 @@ class DicomConversionTests(unittest.TestCase):
         from pydicom.dataset import Dataset
         from pydicom.uid import MRImageStorage
 
-        slices = [Dataset(SOPClassUID=MRImageStorage, SOPInstanceUID=f"1.2.3.{i}",
-                          StudyInstanceUID="1.2.4", SeriesInstanceUID="1.2.4.1", FrameOfReferenceUID="1.2.5",
-                          Manufacturer="SIEMENS", Rows=4, Columns=5, PixelSpacing=[1, 1],
-                          SeriesNumber=i, InstanceNumber=i, ImageOrientationPatient=[1, 0, 0, 0, 1, 0],
-                          ImagePositionPatient=[0, 0, i]) for i in (1, 2, 3)]
+        slices = []
+        for i in (1, 2, 3):
+            dicom = Dataset()
+            fields = {"SOPClassUID": MRImageStorage, "SOPInstanceUID": f"1.2.3.{i}",
+                      "StudyInstanceUID": "1.2.4", "SeriesInstanceUID": "1.2.4.1", "FrameOfReferenceUID": "1.2.5",
+                      "Manufacturer": "SIEMENS", "Rows": 4, "Columns": 5, "PixelSpacing": [1, 1],
+                      "SeriesNumber": i, "InstanceNumber": i, "ImageOrientationPatient": [1, 0, 0, 0, 1, 0],
+                      "ImagePositionPatient": [0, 0, i]}
+            for key, value in fields.items():
+                setattr(dicom, key, value)
+            slices.append(dicom)
         self.assertTrue(is_single_stack(slices))
 
         slices[1].SeriesInstanceUID = "1.2.4.2"

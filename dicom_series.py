@@ -9,7 +9,9 @@ def normalize_series_number(source, destination):
     except ImportError:
         return None
 
-    files = sorted(path for path in source.rglob("*") if path.is_file())
+    contents = sorted(path for path in source.rglob("*") if path.is_file())
+    # NIfTI companions are not part of the DICOM stack passed to the converter.
+    files = [path for path in contents if not path.name.lower().endswith((".nii", ".nii.gz"))]
     if len(files) < 2 or any(path.suffix.lower() not in {".dcm", ".ima"} for path in files):
         return None
 
