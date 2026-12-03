@@ -63,16 +63,24 @@ def load_schema(path, questions=None):
     return data
 
 def main():
+    from aibl_cohort import COHORTS, load_cohort_spec
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--cohort", choices=COHORTS, default="AIBL")
+    parser.add_argument("--labels", type=Path, help="typed JSONL required for the PPMI schema")
     parser.add_argument("--text-model", default=TEXT_MODEL)
     parser.add_argument("--revision")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("output exists; choose a new schema cache")
+    try:
+        spec = load_cohort_spec(args.cohort, args.labels)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     import torch
-    data = encode_schema(aibl_questions(), args.text_model, args.revision, args.device)
+    data = encode_schema(spec.questions, args.text_model, args.revision, args.device)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(data, args.output)
     print(f"Saved frozen question/option embeddings to {args.output}")

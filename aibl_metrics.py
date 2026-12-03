@@ -1,6 +1,6 @@
 """Independent per-question metrics and validation-only temperature scaling."""
 import numpy as np
-from aibl_cohort import CANONICAL, OPTION_IDS
+from aibl_cohort import AIBL_SPEC
 from scripts.schema import QUESTION_IDS
 
 def softmax(logits, temperature=1.):
@@ -12,19 +12,19 @@ def negative_log_likelihood(logits, labels, temperature=1.):
     values = np.asarray(logits, dtype=np.float64) / temperature
     return float(np.mean(np.logaddexp.reduce(values, axis=1) - values[np.arange(len(labels)), labels]))
 
-def validation_loss(logits, labels, question_ids=QUESTION_IDS):
+def validation_loss(logits, labels, question_ids=QUESTION_IDS, label_questions=QUESTION_IDS):
     losses = [negative_log_likelihood(logits[key][mask], labels[mask, i])
-              for i, key in enumerate(QUESTION_IDS)
+              for i, key in enumerate(label_questions)
               if key in question_ids and (mask := labels[:, i] >= 0).any()]
     if not losses:
         raise ValueError("validation set has no observed labels")
     return float(np.mean(losses))
 
-def fit_temperatures(logits, labels, question_ids=QUESTION_IDS):
+def fit_temperatures(logits, labels, question_ids=QUESTION_IDS, label_questions=QUESTION_IDS):
     candidates = np.unique(np.append(np.geomspace(.25, 4., 49), 1.))
     temperatures = {}
     for key in question_ids:
-        i = QUESTION_IDS.index(key)
+        i = label_questions.index(key)
         mask = labels[:, i] >= 0
         selected = labels[mask, i]
         temperatures[key] = (float(min(candidates, key=lambda t: negative_log_likelihood(logits[key][mask], selected, t)))
@@ -71,22 +71,23 @@ def classification(labels, probabilities, names):
             "negative_log_likelihood": float(-np.log(probabilities[np.arange(len(labels)), labels].clip(1e-15)).mean()),
             "confusion_matrix": matrix.tolist()}
 
-def evaluate(logits, labels, temperatures=None, question_ids=QUESTION_IDS):
+def evaluate(logits, labels, temperatures=None, question_ids=None, spec=AIBL_SPEC):
+    question_ids = spec.question_ids if question_ids is None else question_ids
     temperatures = temperatures or dict.fromkeys(question_ids, 1.)
     probabilities = {key: softmax(logits[key], temperatures[key]) for key in question_ids}
     questions = {}
     for key in question_ids:
-        i = QUESTION_IDS.index(key)
+        i = spec.question_ids.index(key)
         mask = labels[:, i] >= 0
-        questions[key] = classification(labels[mask, i], probabilities[key][mask], OPTION_IDS[key])
+        questions[key] = classification(labels[mask, i], probabilities[key][mask], spec.option_ids[key])
         questions[key]["n_missing"] = int((~mask).sum())
-        if CANONICAL[key]["type"] == "score":
+        if spec.questions[key]["type"] == "score":
             prediction = probabilities[key][mask].argmax(1)
             questions[key]["ordinal_index_mae"] = float(np.abs(prediction - labels[mask, i]).mean()) if mask.any() else None
     result = {"questions": questions}
-    if tuple(question_ids) != QUESTION_IDS:
+    if tuple(question_ids) != spec.question_ids:
         return result
-    predictions = np.column_stack([probabilities[key].argmax(1) for key in QUESTION_IDS])
+    predictions = np.column_stack([probabilities[key].argmax(1) for key in spec.question_ids])
     complete = (labels >= 0).all(1)
     result["fully_observed_path"] = {"n": int(complete.sum()),
                                      "exact_accuracy": float((predictions[complete] == labels[complete]).all(1).mean()) if complete.any() else None}

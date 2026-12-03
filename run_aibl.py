@@ -1,4 +1,4 @@
-"""Train and evaluate AIBL decision heads on frozen Neuro-JEPA tokens."""
+"""Train and evaluate AIBL or PPMI decision heads on frozen Neuro-JEPA tokens."""
 import argparse
 import copy
 import hashlib
@@ -6,8 +6,7 @@ import json
 import math
 from pathlib import Path
 import time
-from aibl_cohort import OPTION_IDS, cohort_counts, read_scans, split_scans
-from scripts.schema import AIBL_VERSION, QUESTION_IDS
+from aibl_cohort import AIBL_SPEC, COHORTS, cohort_counts, load_cohort_spec, read_scans, split_scans
 
 DIAGNOSIS_ONLY = ("diagnosis",)
 CHECKPOINT_METRICS = {"diagnosis-macro-f1": "macro_f1", "diagnosis-balanced-accuracy": "balanced_accuracy"}
@@ -42,9 +41,9 @@ def file_hash(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
-def select_features(splits, feature_dir, allow_missing, question_ids):
+def select_features(splits, feature_dir, allow_missing, question_ids, spec=AIBL_SPEC):
     selected, missing = {}, {}
-    indices = [QUESTION_IDS.index(key) for key in question_ids]
+    indices = [spec.question_ids.index(key) for key in question_ids]
     for name, scans in splits.items():
         labeled = [s for s in scans if any(s.labels[i] >= 0 for i in indices)]
         selected[name] = [s for s in labeled if (feature_dir / f"{s.image_id}.npy").is_file()]
@@ -53,8 +52,9 @@ def select_features(splits, feature_dir, allow_missing, question_ids):
         raise ValueError(f"missing labeled MRI tokens by split: {missing}")
     if any(not scans for scans in selected.values()):
         raise ValueError("all three participant splits require labeled tokens")
-    if {s.diagnosis for s in selected["train"] if s.diagnosis >= 0} != set(range(len(OPTION_IDS["diagnosis"]))):
-        raise ValueError("training requires CN, MCI and AD scans")
+    diagnosis_names = spec.option_ids["diagnosis"]
+    if {s.diagnosis for s in selected["train"] if s.diagnosis >= 0} != set(range(len(diagnosis_names))):
+        raise ValueError(f"training requires each diagnosis class: {', '.join(diagnosis_names)}")
     for key, i in zip(question_ids, indices):
         if not any(s.labels[i] >= 0 for s in selected["train"]):
             raise ValueError(f"no training labels for {key}")
@@ -79,7 +79,7 @@ def collect(model, loader, device, question_ids):
             labels.append(targets.numpy())
     return {key: np.concatenate(values) for key, values in chunks.items()}, np.concatenate(labels), forward_seconds
 
-def fit(args, splits):
+def fit(args, splits, spec=AIBL_SPEC):
     if args.output.exists():
         raise ValueError("output directory exists; choose a new run directory")
     if not args.features.is_dir():
@@ -95,14 +95,14 @@ def fit(args, splits):
         provenance = {"encoder_kind": "unverified", "reason": "explicit test/legacy feature override"}
     else:
         raise ValueError("missing feature_manifest.json; extract Neuro-JEPA tokens first")
-    question_ids = DIAGNOSIS_ONLY if args.objective == "diagnosis" else QUESTION_IDS
-    usable, missing = select_features(splits, args.features, args.allow_missing_features, question_ids)
-    diagnosis_names = OPTION_IDS["diagnosis"]
-    diagnosis_counts = cohort_counts(usable["train"])["questions"]["diagnosis"]["support"]
+    question_ids = DIAGNOSIS_ONLY if args.objective == "diagnosis" else spec.question_ids
+    usable, missing = select_features(splits, args.features, args.allow_missing_features, question_ids, spec)
+    diagnosis_names = spec.option_ids["diagnosis"]
+    diagnosis_counts = cohort_counts(usable["train"], spec)["questions"]["diagnosis"]["support"]
     if args.select_by in CHECKPOINT_METRICS:
         validation_classes = {scan.diagnosis for scan in usable["validation"] if scan.diagnosis >= 0}
         if len(validation_classes) != len(diagnosis_names):
-            raise ValueError(f"{args.select_by} requires CN, MCI and AD in validation; use --select-by validation-loss")
+            raise ValueError(f"{args.select_by} requires {', '.join(diagnosis_names)} in validation; use --select-by validation-loss")
     if provenance["encoder_kind"] == "neuro-jepa":
         for scans in usable.values():
             for scan in scans:
@@ -118,7 +118,7 @@ def fit(args, splits):
     torch.manual_seed(train_seed)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
     linear = args.head == "linear"
-    schema = None if linear else load_schema(args.schema_embeddings)
+    schema = None if linear else load_schema(args.schema_embeddings, spec.questions)
     training = TokenDataset(usable["train"], args.features, pool_tokens=linear)
     generator = torch.Generator().manual_seed(train_seed) if args.train_seed is not None else None
     loaders = {name: DataLoader(training if name == "train" else TokenDataset(scans, args.features, training.width, linear),
@@ -128,13 +128,13 @@ def fit(args, splits):
     if linear:
         model = AIBLLinearDiagnosisModel(training.width, len(diagnosis_names))
         head_config = model.config
-        head_format = "aibl-linear-diagnosis-v1"
+        head_format = f"{spec.name.lower()}-linear-diagnosis-v1"
         head_name = "mean-pooled linear diagnosis head"
     else:
         model = AIBLDecisionModel(training.width, schema, width=args.width, routing_layers=args.routing_layers,
                                   layers=args.layers, heads=args.heads, feedforward=args.feedforward, dropout=args.dropout)
         head_config = model.head.config
-        head_format = "aibl-joint-schema-head-v1"
+        head_format = f"{spec.name.lower()}-joint-schema-head-v1"
         head_name = "MRI-adapted CLEF JointSchemaHead"
     model.to(device)
     trainable_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -151,6 +151,7 @@ def fit(args, splits):
                  if args.lr_schedule == "warmup-cosine" else None)
     best, best_state, history = (float("inf"), float("inf")), None, []
     checkpoint_metric = CHECKPOINT_METRICS.get(args.select_by)
+    logged_classes = ("MCI",) if spec.name == "AIBL" else diagnosis_names
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     started = time.perf_counter()
@@ -163,7 +164,7 @@ def fit(args, splits):
         for tokens, mask, labels in loaders["train"]:
             optimizer.zero_grad(set_to_none=True)
             outputs = model(tokens.to(device), mask.to(device), shuffle_choice_options=True)
-            loss = decision_loss(outputs, labels.to(device), question_ids, weights)
+            loss = decision_loss(outputs, labels.to(device), question_ids, weights, spec.question_ids)
             if not torch.isfinite(loss):
                 raise ValueError("non-finite training loss")
             train_loss_sum += len(labels) * loss.detach()
@@ -175,23 +176,24 @@ def fit(args, splits):
                 scheduler.step()
         train_loss = train_loss_sum.item() / len(training)
         validation, labels, _ = collect(model, loaders["validation"], device, question_ids)
-        loss = validation_loss(validation, labels, question_ids)
+        loss = validation_loss(validation, labels, question_ids, spec.question_ids)
         if not math.isfinite(loss):
             raise ValueError(f"non-finite validation loss at epoch {epoch}")
-        diagnosis = evaluate(validation, labels, question_ids=DIAGNOSIS_ONLY)["questions"]["diagnosis"]
+        diagnosis = evaluate(validation, labels, question_ids=DIAGNOSIS_ONLY, spec=spec)["questions"]["diagnosis"]
         selection_value = diagnosis[checkpoint_metric] if checkpoint_metric else loss
         score = (-selection_value, diagnosis["negative_log_likelihood"]) if checkpoint_metric else (loss, 0.)
-        mci_recall = diagnosis["recall_by_class"]["MCI"]
+        recalls = {label: diagnosis["recall_by_class"][label] for label in logged_classes}
         history.append({"epoch": epoch, "train_loss": train_loss, "validation_loss": loss,
                         "learning_rate_start": starting_lr, "learning_rate_end": ending_lr,
                         "selection_value": selection_value,
                         "diagnosis_macro_f1": diagnosis["macro_f1"], "diagnosis_balanced_accuracy": diagnosis["balanced_accuracy"],
-                        "mci_recall": mci_recall})
+                        **{f"{label.lower()}_recall": recall for label, recall in recalls.items()}})
         progress = f"epoch {epoch:03d} train loss {train_loss:.5f} | validation loss {loss:.5f} | lr {ending_lr:.2e}"
         if checkpoint_metric:
             progress += f" | {args.select_by}={selection_value:.5f}"
-        if mci_recall is not None:
-            progress += f" | MCI recall={mci_recall:.1%}"
+        for label, recall in recalls.items():
+            if recall is not None:
+                progress += f" | {label} recall={recall:.1%}"
         print(progress, flush=True)
         if score < best:
             best, best_epoch, best_state = score, epoch, copy.deepcopy(model.state_dict())
@@ -202,7 +204,7 @@ def fit(args, splits):
         raise ValueError("no finite validation checkpoint")
     model.load_state_dict(best_state)
     validation, labels, _ = collect(model, loaders["validation"], device, question_ids)
-    temperatures = fit_temperatures(validation, labels, question_ids)
+    temperatures = fit_temperatures(validation, labels, question_ids, spec.question_ids)
     logits, labels, seconds = collect(model, loaders["test"], device, question_ids)
     model_name = ("Neuro-JEPA" if provenance["encoder_kind"] == "neuro-jepa" else "Unverified encoder features")
     recipe = {"head": args.head, "preset": args.preset, "objective": args.objective,
@@ -213,15 +215,15 @@ def fit(args, splits):
               "weight_decay": args.weight_decay, "lr_schedule": args.lr_schedule, "warmup_ratio": args.warmup_ratio,
               "warmup_steps": warmup_steps, "patience": args.patience, "epochs_completed": len(history),
               "stopped_early": len(history) < args.epochs}
-    report = {"model": model_name + " + " + head_name, "head_config": head_config, "training": recipe,
-              "label_schema": AIBL_VERSION, "seed": args.seed, "train_seed": train_seed, "best_epoch": best_epoch,
+    report = {"model": model_name + " + " + head_name, "cohort": spec.name, "head_config": head_config, "training": recipe,
+              "label_schema": spec.label_schema, "seed": args.seed, "train_seed": train_seed, "best_epoch": best_epoch,
               "labels_sha256": file_hash(args.labels),
               "schema_cache_sha256": file_hash(args.schema_embeddings) if schema is not None else None,
               "text_encoder": {k: schema[k] for k in ("model_id", "revision", "schema_hash")} if schema is not None else None,
               "encoder": {k: v for k, v in provenance.items() if k != "images"}, "missing_labeled_features": missing,
-              "splits": {name: cohort_counts(scans) for name, scans in usable.items()},
-              "temperatures": temperatures, "test_raw": evaluate(logits, labels, question_ids=question_ids),
-              "test_calibrated": evaluate(logits, labels, temperatures, question_ids), "history": history,
+              "splits": {name: cohort_counts(scans, spec) for name, scans in usable.items()},
+              "temperatures": temperatures, "test_raw": evaluate(logits, labels, question_ids=question_ids, spec=spec),
+              "test_calibrated": evaluate(logits, labels, temperatures, question_ids, spec), "history": history,
               "runtime": {"device": str(device), "training_wall_seconds": time.perf_counter() - started,
                           "test_head_and_transfer_seconds": seconds, "test_scans": len(labels),
                           "head_ms_per_scan": seconds * 1000 / len(labels),
@@ -234,7 +236,7 @@ def fit(args, splits):
                 "diagnosis_option_ids": list(diagnosis_names),
                 "schema": schema, "state_dict": model.cpu().state_dict(), "temperatures": temperatures,
                 "encoder": {k: v for k, v in provenance.items() if k != "images"},
-                "label_schema": AIBL_VERSION}, args.output / "decision_head.pt")
+                "label_schema": spec.label_schema}, args.output / "decision_head.pt")
     print(f"Saved held-out {args.objective} metrics to {args.output}")
 
 def main():
@@ -243,6 +245,7 @@ def main():
     for name in ("inspect", "fit"):
         command = commands.add_parser(name)
         command.add_argument("--labels", type=Path, required=True)
+        command.add_argument("--cohort", choices=COHORTS, default="AIBL")
         command.add_argument("--seed", type=int, default=17, help="participant split seed")
     command.add_argument("--features", type=Path, required=True)
     command.add_argument("--schema-embeddings", type=Path, help="cached MiniLM schema embeddings for the CLEF head")
@@ -276,10 +279,12 @@ def main():
     command.add_argument("--allow-unverified-features", action="store_true", help="explicit synthetic/legacy cache override")
     args = parser.parse_args()
     try:
-        scans = read_scans(args.labels)
+        spec = load_cohort_spec(args.cohort, args.labels)
+        scans = read_scans(args.labels, spec)
         splits = split_scans(scans, args.seed)
         if args.command == "inspect":
-            print(json.dumps({"cohort": cohort_counts(scans), **{name: cohort_counts(s) for name, s in splits.items()}}, indent=2))
+            print(json.dumps({"cohort": cohort_counts(scans, spec),
+                              **{name: cohort_counts(s, spec) for name, s in splits.items()}}, indent=2))
         else:
             set_fit_defaults(args)
             if args.head == "linear" and args.objective != "diagnosis":
@@ -294,7 +299,7 @@ def main():
                 raise ValueError("patience must be nonnegative and warmup ratio must be in [0, 1)")
             if args.lr_schedule == "constant" and args.warmup_ratio:
                 raise ValueError("a positive warmup ratio requires --lr-schedule warmup-cosine")
-            fit(args, splits)
+            fit(args, splits, spec)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         parser.exit(2, f"error: {error}\n")
 

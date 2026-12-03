@@ -1,4 +1,4 @@
-"""Summarize AIBL diagnosis across seeds and optionally plot loss histories."""
+"""Summarize MRI cohort diagnosis across seeds and optionally plot loss histories."""
 import argparse
 import json
 from pathlib import Path
@@ -8,7 +8,8 @@ from statistics import fmean, stdev
 def run_configuration(report):
     training = report["training"]
     outcomes = {"selected_validation_value", "diagnosis_weights", "warmup_steps", "epochs_completed", "stopped_early"}
-    return (report["labels_sha256"], report.get("schema_cache_sha256"), report["encoder"], report["head_config"],
+    return (report.get("cohort", "AIBL"), report["labels_sha256"], report.get("schema_cache_sha256"),
+            report["encoder"], report["head_config"],
             {key: value for key, value in training.items() if key not in outcomes})
 
 
@@ -23,12 +24,13 @@ def summarize(reports):
         runs.append({"split_seed": report["seed"], "train_seed": report.get("train_seed", report["seed"]),
                      "best_epoch": report["best_epoch"], "accuracy": diagnosis["accuracy"],
                      "balanced_accuracy": diagnosis["balanced_accuracy"], "macro_f1": diagnosis["macro_f1"],
-                     "mci_recall": diagnosis["recall_by_class"]["MCI"]})
+                     **{f"{label.lower()}_recall": recall for label, recall in diagnosis["recall_by_class"].items()}})
     if len({(item["split_seed"], item["train_seed"]) for item in runs}) != len(runs):
         raise ValueError("duplicate split and training seed pair")
 
     summary = {}
-    for metric in ("accuracy", "balanced_accuracy", "macro_f1", "mci_recall"):
+    recall_keys = [key for key in runs[0] if key.endswith("_recall")]
+    for metric in ("accuracy", "balanced_accuracy", "macro_f1", *recall_keys):
         values = [row[metric] for row in runs if row[metric] is not None]
         summary[metric] = {"n": len(values), "mean": fmean(values) if values else None,
                            "sample_std": stdev(values) if len(values) > 1 else None}
@@ -48,7 +50,7 @@ def plot_losses(reports, output):
         panels.insert(0, ("train_loss", "Training objective loss"))
     figure, axes = plt.subplots(len(panels), 1, figsize=(9, 2.8 * len(panels) + 1), sharex=True,
                                 squeeze=False, layout="constrained")
-    figure.suptitle("AIBL loss by epoch", weight="bold")
+    figure.suptitle(f'{reports[0].get("cohort", "AIBL")} loss by epoch', weight="bold")
     for axis, (key, label) in zip(axes[:, 0], panels):
         for report in reports:
             history = [item for item in report["history"] if key in item]

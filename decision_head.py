@@ -194,10 +194,10 @@ def collate(rows):
     mask = torch.arange(tokens.shape[1])[None, :] >= lengths[:, None]
     return tokens, mask, torch.stack(labels)
 
-def decision_loss(outputs, labels, question_ids, diagnosis_weights=None):
+def decision_loss(outputs, labels, question_ids, diagnosis_weights=None, label_questions=QUESTION_IDS):
     losses = []
     for key in question_ids:
-        i = QUESTION_IDS.index(key)
+        i = label_questions.index(key)
         observed = labels[:, i] >= 0
         if observed.any():
             weights = diagnosis_weights if key == "diagnosis" else None
