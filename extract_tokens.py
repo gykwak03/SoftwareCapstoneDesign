@@ -125,8 +125,23 @@ def convert_dicom(source, destination, *, image_id=None):
             validate_equalized_volume(corrected, destination / f"scan{extension}", label)
             print(f"{label}: dcm2niix selected equal-spacing volume {corrected.name}", flush=True)
             return corrected
+    if len(volumes) == 2 and duplicate_volumes(*volumes):
+        print(f"{label}: dcm2niix produced two equivalent volumes; selected {volumes[0].name}", flush=True)
+        return volumes[0]
     raise ValueError(f"{label}: dcm2niix produced {len(volumes)} NIfTI files ({', '.join(sorted(files)) or 'none'}); "
                      f"expected one MRI series\n{diagnostic}")
+
+
+def duplicate_volumes(first, second):
+    """Accept duplicate DICOM representations only when geometry and scaled voxels agree."""
+    import nibabel as nib
+    import numpy as np
+
+    a, b = nib.load(first), nib.load(second)
+    # Multiframe and single-frame exports can differ in affine rounding.
+    return (len(a.shape) == 3 and a.shape == b.shape
+            and np.allclose(a.affine, b.affine, rtol=0., atol=1e-4)
+            and np.array_equal(np.asanyarray(a.dataobj), np.asanyarray(b.dataobj)))
 
 
 def validate_equalized_volume(corrected, original, label):

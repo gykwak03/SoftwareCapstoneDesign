@@ -32,3 +32,28 @@ class DicomConversionTests(unittest.TestCase):
             with patch("extract_tokens.subprocess.run", return_value=CompletedProcess([], 0, conversion, warning)):
                 with self.assertRaisesRegex(ValueError, r"I132856: dcm2niix produced 3 NIfTI files.*scan_other"):
                     convert_dicom(Path("I132856"), output)
+
+    def test_multiframe_duplicate_requires_identical_voxels_and_matching_geometry(self):
+        with TemporaryDirectory() as temp:
+            output = Path(temp)
+            first = output / "scan.nii.gz"
+            second = output / "scana.nii.gz"
+            data = np.arange(60, dtype=np.int16).reshape(3, 4, 5)
+            affine = np.eye(4)
+            rounded_affine = affine.copy()
+            rounded_affine[0, 0] += 1e-5
+            nib.save(nib.Nifti1Image(data, affine), first)
+            nib.save(nib.Nifti1Image(data, rounded_affine), second)
+
+            with patch("extract_tokens.subprocess.run", return_value=CompletedProcess([], 0, "", "")):
+                self.assertEqual(convert_dicom(Path("I1678671"), output), first)
+
+                shifted_affine = affine.copy()
+                shifted_affine[0, 3] = 1.
+                nib.save(nib.Nifti1Image(data, shifted_affine), second)
+                with self.assertRaisesRegex(ValueError, "expected one MRI series"):
+                    convert_dicom(Path("I1678671"), output)
+
+                nib.save(nib.Nifti1Image(data + 1, affine), second)
+                with self.assertRaisesRegex(ValueError, "expected one MRI series"):
+                    convert_dicom(Path("I1678671"), output)
