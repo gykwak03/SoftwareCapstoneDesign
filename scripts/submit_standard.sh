@@ -49,10 +49,51 @@ PY
 mkdir -p features
 exec 9>"features/.${cohort}_standard.submit.lock"
 flock -n 9
+
+submit() {
+  local output dependency_job="$1"
+  local -a dependency
+  shift
+  while true; do
+    dependency=()
+    if [[ -n "$dependency_job" ]]; then
+      local state
+      state="$(sacct -n -X -j "$dependency_job" --format=State --parsable2 | head -n 1)"
+      case "$state" in
+        COMPLETED) ;;
+        ''|PENDING|RUNNING|COMPLETING|CONFIGURING|REQUEUED)
+          dependency=(--dependency="afterok:$dependency_job" --kill-on-invalid-dep=yes)
+          ;;
+        *)
+          printf 'Token preparation %s ended in %s\n' "$dependency_job" "$state" >&2
+          return 1
+          ;;
+      esac
+    fi
+
+    local errors
+    errors="$(mktemp)"
+    if output="$(sbatch "${dependency[@]}" "$@" 2>"$errors")"; then
+      cat "$errors" >&2
+      rm -- "$errors"
+      printf '%s\n' "$output"
+      return
+    fi
+    if [[ "${STANDARD_WAIT_FOR_SLOTS:-0}" != 1 ]] || ! grep -q 'QOSMaxSubmitJobPerUserLimit' "$errors"; then
+      cat "$errors" >&2
+      rm -- "$errors"
+      return 1
+    fi
+    rm -- "$errors"
+    printf '%s waiting for a Slurm submission slot\n' "$STANDARD_COHORT" >&2
+    sleep 45
+  done
+}
+
 prep_name="$cohort-tokens"
 prep_id="$(squeue -h -u "$USER" -n "$prep_name" -o '%i')"
 if [[ -z "$prep_id" ]]; then
-  prep_id="$(sbatch --parsable --job-name="$prep_name" --partition="$partition" \
+  prep_id="$(submit '' --parsable --job-name="$prep_name" --partition="$partition" \
     --nodes=1 --ntasks=1 --gres=gpu:4 --cpus-per-task=16 \
     --mem="${AIBL_MEMORY:-24G}" --time="${AIBL_TIME:-1-00:00:00}" \
     --chdir="$PROJECT" --output="$WORK/$cohort-tokens-%j.log" --export=ALL \
@@ -89,8 +130,8 @@ for arm in constant warmcos; do
       continue
     fi
     STANDARD_RUN="$run" STANDARD_SEED="$seed" STANDARD_LR="$lr" STANDARD_SCHEDULE="$schedule" STANDARD_WARMUP="$warmup" \
-      sbatch --parsable --job-name="$name" --partition="$partition" --dependency="afterok:$prep_id" \
-      --kill-on-invalid-dep=yes --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task="${AIBL_CPUS:-4}" \
+      submit "$prep_id" --parsable --job-name="$name" --partition="$partition" \
+      --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task="${AIBL_CPUS:-4}" \
       --mem="${AIBL_MEMORY:-24G}" --time="${AIBL_TIME:-1-00:00:00}" \
       --chdir="$PROJECT" --output="$WORK/$cohort-$arm-$seed-%j.log" --export=ALL \
       --wrap='
