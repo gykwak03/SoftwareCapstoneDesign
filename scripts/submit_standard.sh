@@ -11,7 +11,8 @@ WORK="${AIBL_WORK_DIR:-$(dirname "$PROJECT")}"
 export STANDARD_COHORT="$1" STANDARD_MANIFEST="$(realpath -- "$2")"
 cohort="${STANDARD_COHORT,,}"
 export STANDARD_PYTHON="${PYTHON:-$WORK/.venv/bin/python}"
-export STANDARD_LABELS="data/typed_v1/$STANDARD_COHORT.jsonl"
+export STANDARD_LABELS="${STANDARD_LABELS:-data/typed_v1/$STANDARD_COHORT.jsonl}"
+export STANDARD_ALLOW_MISSING="${STANDARD_ALLOW_MISSING:-0}"
 export STANDARD_FEATURES="features/${cohort}_neurojepa_base"
 export STANDARD_SCHEMA="features/${cohort}_schema_minilm.pt"
 export STANDARD_CHECKPOINT="${CHECKPOINT:-$WORK/Neuro-JEPA}"
@@ -32,18 +33,23 @@ labels = Path(os.environ["STANDARD_LABELS"])
 spec = load_cohort_spec(cohort, labels)
 scans = read_scans(labels, spec)
 volumes = read_manifest(Path(os.environ["STANDARD_MANIFEST"]))
-if set(volumes) != {scan.image_id for scan in scans}:
-    raise SystemExit(f"{cohort}: manifest does not cover exactly the typed MRI labels")
+label_ids = {scan.image_id for scan in scans}
+missing_ids = label_ids - volumes.keys()
+if volumes.keys() - label_ids:
+    raise SystemExit(f"{cohort}: manifest contains MRI IDs absent from the labels")
+if missing_ids and os.environ["STANDARD_ALLOW_MISSING"] != "1":
+    raise SystemExit(f"{cohort}: manifest is missing {len(missing_ids)} typed MRI labels")
 expected = set(range(len(spec.option_ids["diagnosis"])))
 for split, scans_in_split in split_scans(scans, 17).items():
-    if {scan.diagnosis for scan in scans_in_split if scan.diagnosis >= 0} != expected:
+    available = [scan for scan in scans_in_split if scan.image_id in volumes]
+    if {scan.diagnosis for scan in available if scan.diagnosis >= 0} != expected:
         raise SystemExit(f"{cohort}: {split} does not cover all diagnosis classes")
     if split == "train" and any(
-        not any(scan.labels[index] >= 0 for scan in scans_in_split)
+        not any(scan.labels[index] >= 0 for scan in available)
         for index in range(len(spec.question_ids))
     ):
         raise SystemExit(f"{cohort}: a joint question has no training labels")
-print(f"{cohort}: {len(volumes)} MRI inputs and three participant splits verified")
+print(f"{cohort}: {len(volumes)}/{len(label_ids)} MRI inputs and three participant splits verified")
 PY
 
 mkdir -p features
@@ -136,7 +142,11 @@ for arm in constant warmcos; do
       --chdir="$PROJECT" --output="$WORK/$cohort-$arm-$seed-%j.log" --export=ALL \
       --wrap='
         umask 077
-        exec "$STANDARD_PYTHON" -u run_aibl.py fit --cohort "$STANDARD_COHORT" --labels "$STANDARD_LABELS" --features "$STANDARD_FEATURES" --schema-embeddings "$STANDARD_SCHEMA" --output "$STANDARD_RUN" --device cuda --head clef --preset standard --objective joint --seed 17 --train-seed "$STANDARD_SEED" --epochs 25 --batch-size 4 --diagnosis-weighting balanced --select-by diagnosis-balanced-accuracy --learning-rate "$STANDARD_LR" --lr-schedule "$STANDARD_SCHEDULE" --warmup-ratio "$STANDARD_WARMUP" --patience 0
+        set --
+        if [ "$STANDARD_ALLOW_MISSING" = 1 ]; then
+          set -- --allow-missing-features
+        fi
+        exec "$STANDARD_PYTHON" -u run_aibl.py fit --cohort "$STANDARD_COHORT" --labels "$STANDARD_LABELS" --features "$STANDARD_FEATURES" --schema-embeddings "$STANDARD_SCHEMA" --output "$STANDARD_RUN" --device cuda --head clef --preset standard --objective joint --seed 17 --train-seed "$STANDARD_SEED" --epochs 25 --batch-size 4 --diagnosis-weighting balanced --select-by diagnosis-balanced-accuracy --learning-rate "$STANDARD_LR" --lr-schedule "$STANDARD_SCHEDULE" --warmup-ratio "$STANDARD_WARMUP" --patience 0 "$@"
       '
   done
 done
