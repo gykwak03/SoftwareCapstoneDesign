@@ -39,6 +39,8 @@ def options(question):
     if kind == "choice":
         return list(question["criteria"].items())
     if kind == "score":
+        if question.get("value_encoding") == "raw_numeric":
+            return [(str(value), text) for value, text in zip(question["numeric_values"], question["criteria"])]
         return [(str(i), text) for i, text in enumerate(question["criteria"])]
     raise ValueError(f"unsupported question type: {kind}")
 
@@ -87,7 +89,13 @@ def validate_record(row):
             if type(value) is not bool:
                 raise ValueError(f"noul target must be boolean: {key}")
         elif question["type"] == "score":
-            if type(value) is not int or str(value) not in allowed:
+            if question.get("value_encoding") == "raw_numeric":
+                values = question["numeric_values"]
+                if type(value) not in (int, float) or value not in values:
+                    raise ValueError(f"invalid raw score: {key}")
+                if targets[key].get("class_index") != values.index(value):
+                    raise ValueError(f"inconsistent score class_index: {key}")
+            elif type(value) is not int or str(value) not in allowed:
                 raise ValueError(f"invalid ordered score index: {key}")
         elif not isinstance(value, str) or value not in allowed:
             raise ValueError(f"invalid choice target: {key}")

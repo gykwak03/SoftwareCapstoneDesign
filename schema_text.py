@@ -68,7 +68,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cohort", choices=COHORTS, default="AIBL")
-    parser.add_argument("--labels", type=Path, help="typed JSONL required for the PPMI schema")
+    parser.add_argument("--labels", type=Path, help="typed JSONL for the selected cohort schema")
     parser.add_argument("--text-model", default=TEXT_MODEL)
     parser.add_argument("--revision")
     parser.add_argument("--device", default="cpu")

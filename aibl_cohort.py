@@ -11,6 +11,14 @@ SCHEMA = AIBL_VERSION
 IMAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
 CANONICAL = aibl_questions()
 COHORTS = ("AIBL", "PPMI")
+FIXED_SCHEMA_CONTROLS = {
+    "ADNI": "CN",
+    "CANDI": "Normal",
+    "CCNMD": "non_schizophrenia",
+    "COBRE": "Control",
+    "NUSDAST": "non_schizophrenia",
+}
+COHORTS += tuple(FIXED_SCHEMA_CONTROLS)
 
 
 @dataclass(frozen=True)
@@ -18,6 +26,7 @@ class CohortSpec:
     name: str
     label_schema: str
     questions: dict
+    control_diagnosis: str = "CN"
 
     @cached_property
     def question_ids(self):
@@ -39,14 +48,29 @@ OPTION_IDS = AIBL_SPEC.option_ids
 def load_cohort_spec(cohort, labels=None):
     if cohort == "AIBL":
         return AIBL_SPEC
-    if cohort != "PPMI" or labels is None:
-        raise ValueError("PPMI requires the typed PPMI labels JSONL")
+    if cohort not in COHORTS or labels is None:
+        raise ValueError(f"{cohort} requires a supported cohort and its typed labels JSONL")
 
     with labels.open(encoding="utf-8-sig") as stream:
         first_line = next((line for line in stream if line.strip()), "")
     try:
         row = json.loads(first_line)
         questions = row["request"]["questions"]
+        if cohort in FIXED_SCHEMA_CONTROLS:
+            if (row["schema_version"] not in {"cohort-typed-questions-v1", "cohort-clinical-diagnosis-v3"}
+                    or not row["id"].startswith(f"{cohort}:")):
+                raise ValueError("expected a supported typed label version and cohort ID")
+            if questions["condition_present"]["type"] != "noul" or questions["diagnosis"]["type"] != "choice":
+                raise ValueError("expected binary condition and categorical diagnosis questions")
+            choices = questions["diagnosis"]["criteria"]
+            control = FIXED_SCHEMA_CONTROLS[cohort]
+            if control not in choices or len(choices) < 2:
+                raise ValueError("expected the control and at least one clinical diagnosis")
+            diagnosis_order = [control, *sorted(choices.keys() - {control})]
+            diagnosis = {**questions["diagnosis"], "criteria": {key: choices[key] for key in diagnosis_order}}
+            auxiliaries = {key: questions[key] for key in sorted(questions.keys() - {"condition_present", "diagnosis"})}
+            ordered = {"condition_present": questions["condition_present"], "diagnosis": diagnosis, **auxiliaries}
+            return CohortSpec(cohort, row["schema_version"], ordered, control)
         kinds = {"condition_present": "noul", "diagnosis": "choice", "gds15": "score"}
         if (row["schema_version"] != "cohort-typed-questions-v1" or not row["id"].startswith("PPMI:")
                 or set(questions) != set(kinds) or any(questions[key]["type"] != kind for key, kind in kinds.items())):
@@ -58,7 +82,7 @@ def load_cohort_spec(cohort, labels=None):
         if [key for key, _ in options(questions["gds15"])] != [str(value) for value in range(16)]:
             raise ValueError("expected integer GDS-15 options in the range 0–15")
     except (AttributeError, KeyError, TypeError, ValueError) as error:
-        raise ValueError(f"{labels}: invalid PPMI question schema ({error})") from error
+        raise ValueError(f"{labels}: invalid {cohort} question schema ({error})") from error
 
     # Diagnosis choices are shuffled per record. Keep predictions and weights in CN, PD order.
     questions["diagnosis"] = {**questions["diagnosis"], "criteria": {key: choices[key] for key in ("CN", "PD")}}
@@ -88,12 +112,15 @@ def parse_scan(row, spec=AIBL_SPEC):
         raise ValueError(f"split_group must match the {spec.name} participant ID")
     values = [row["targets"][key]["value"] for key in spec.question_ids]
     condition, diagnosis = values[:2]
-    if condition is not None and diagnosis is not None and condition != (diagnosis != "CN"):
+    if (spec.name in {"AIBL", "PPMI"} and condition is not None and diagnosis is not None
+            and condition != (diagnosis != spec.control_diagnosis)):
         raise ValueError("inconsistent clinical condition and diagnosis")
     labels = []
     for key, value in zip(spec.question_ids, values):
         if value is None:
             labels.append(-1)
+        elif spec.questions[key].get("value_encoding") == "raw_numeric":
+            labels.append(row["targets"][key]["class_index"])
         else:
             identifier = str(value).lower() if type(value) is bool else str(value)
             labels.append(spec.option_ids[key].index(identifier))

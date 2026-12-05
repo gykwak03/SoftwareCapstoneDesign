@@ -1,4 +1,4 @@
-"""Train and evaluate AIBL or PPMI decision heads on frozen Neuro-JEPA tokens."""
+"""Train and evaluate MRI decision heads on frozen Neuro-JEPA tokens."""
 import argparse
 import copy
 import hashlib
