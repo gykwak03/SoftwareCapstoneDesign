@@ -16,6 +16,7 @@ FIXED_SCHEMA_CONTROLS = {
     "CANDI": "Normal",
     "CCNMD": "non_schizophrenia",
     "COBRE": "Control",
+    "DecNef": "0",
     "NUSDAST": "non_schizophrenia",
 }
 COHORTS += tuple(FIXED_SCHEMA_CONTROLS)
@@ -112,8 +113,7 @@ def parse_scan(row, spec=AIBL_SPEC):
         raise ValueError(f"split_group must match the {spec.name} participant ID")
     values = [row["targets"][key]["value"] for key in spec.question_ids]
     condition, diagnosis = values[:2]
-    if (spec.name in {"AIBL", "PPMI"} and condition is not None and diagnosis is not None
-            and condition != (diagnosis != spec.control_diagnosis)):
+    if condition is not None and diagnosis is not None and condition != (diagnosis != spec.control_diagnosis):
         raise ValueError("inconsistent clinical condition and diagnosis")
     labels = []
     for key, value in zip(spec.question_ids, values):
