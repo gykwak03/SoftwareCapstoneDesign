@@ -17,6 +17,7 @@ FIXED_SCHEMA_CONTROLS = {
     "CCNMD": "non_schizophrenia",
     "COBRE": "Control",
     "DecNef": "0",
+    "MCICShare": "CN",
     "NUSDAST": "non_schizophrenia",
 }
 COHORTS += tuple(FIXED_SCHEMA_CONTROLS)
